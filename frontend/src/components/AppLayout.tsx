@@ -32,6 +32,7 @@ import type { Permission } from '../utils/permissions';
 import { brandGrad, colors } from '../theme';
 import { clientLabel } from '../utils/clients';
 import { formatDate } from '../utils/format';
+import AlertsBell from './AlertsBell';
 
 const NAV: { key: string; label: string; to: string; icon: ReactNode; perm: Permission }[] = [
   { key: 'documents', label: 'Annotation Table', to: '/documents', icon: <ListIcon fontSize="small" />, perm: 'view_documents' },
@@ -274,6 +275,8 @@ export default function AppLayout() {
                 </Tooltip>
               </>
             )}
+
+            <AlertsBell />
 
             <ButtonBase
               onClick={(e) => setAnchor(e.currentTarget)}

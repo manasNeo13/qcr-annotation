@@ -15,6 +15,7 @@
  */
 import { env } from '../config/env.js';
 import { repo } from '../repos/index.js';
+import { getAlertAt } from './alerts.js';
 
 // Split team: assign new captures BEFORE announcing → members' lists + events already filtered.
 const split = env.DATA_SOURCE === 'mongo' ? await import('../repos/split.js') : null;
@@ -182,6 +183,7 @@ export async function poll(req, res) {
     updated,
     changed: !!since && changedAt > since,
     stale,
+    alertSince: !!since && getAlertAt() > since,
   });
 }
 

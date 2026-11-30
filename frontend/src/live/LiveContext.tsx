@@ -55,6 +55,8 @@ interface PollResult {
   changed: boolean;
   /** Server can't tell what happened since `since` → reload lists. */
   stale?: boolean;
+  /** New confidence alerts were created since the last poll. */
+  alertSince?: boolean;
 }
 
 export function LiveProvider({ children }: { children: ReactNode }) {
@@ -119,6 +121,9 @@ export function LiveProvider({ children }: { children: ReactNode }) {
         if (r.changed) {
           refreshLists(qc);
           emit({ kind: 'changed' });
+        }
+        if (r.alertSince) {
+          qc.invalidateQueries({ queryKey: ['alerts'] });
         }
         setStatus('live');
       } catch (e) {

@@ -349,4 +349,12 @@ export const mockApi = {
     await delay(800);
     return { message: 'Mock: 0 rows processed', inserted: 0, updated: 0, skipped: 0 };
   },
+
+  async getAlerts() {
+    return { items: [], total: 0, page: 1, pageSize: 20 };
+  },
+
+  async dismissAlert(_id: string) {
+    void _id;
+  },
 };

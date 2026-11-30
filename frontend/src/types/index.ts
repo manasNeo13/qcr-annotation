@@ -440,3 +440,22 @@ export interface AccuracyReport {
   mismatches: AccMismatch[];
   rows: AccRow[];
 }
+
+// ── Confidence alerts ─────────────────────────────────────────────────────
+/** A single confidence alert: AI was green on a field but the user overrode it. */
+export interface ConfidenceAlert {
+  id: string;
+  requestId: string;
+  envId: string;
+  /** Fields where the AI color was green but user edited (e.g. ['mrp', 'exp']). */
+  fields: string[];
+  clientName: string;
+  createdAt: string;
+}
+
+export interface AlertsResponse {
+  items: ConfidenceAlert[];
+  total: number;
+  page: number;
+  pageSize: number;
+}

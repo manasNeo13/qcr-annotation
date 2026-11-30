@@ -847,7 +847,8 @@ export const mongoRepo = {
     db = client.db();
     await db.command({ ping: 1 });
     console.log(`[repo] mongo — db "${db.databaseName}"`);
-
+    // Ensure alerts indexes (idempotent: no-op if they already exist).
+    mongoRepo.alerts.ensureIndexes().catch((e) => console.warn(`[alerts] ensureIndexes: ${e.message}`));
   },
   async close() {
     await client?.close();
@@ -1354,6 +1355,124 @@ export const mongoRepo = {
       const rebuilt = [];
       for (const c of clients) rebuilt.push(await rebuildAccuracy(c));
       return { converted: old.length, ...auto, accuracy: rebuilt.filter((r) => r.groups) };
+    },
+  },
+
+  // ── Confidence alerts ─────────────────────────────────────────────────────
+  alerts: {
+    /** Create unique indexes on first use (idempotent). */
+    async ensureIndexes() {
+      await col('alerts').createIndex({ session_result_id: 1 }, { unique: true });
+      await col('alerts').createIndex({ client: 1, dismissed_by: 1, created_at: -1 });
+    },
+
+    /**
+     * Scan session_results modified since `sinceMs`, join metadata.colors,
+     * and upsert into `alerts` for any edited field that was green.
+     * Returns { latestAt, hasNew } for the worker bookmark.
+     */
+    async processEdits(sinceMs) {
+      const sinceDate = new Date(sinceMs);
+      const FIELDS = ['mrp', 'batch', 'mfd', 'exp'];
+
+      const edited = await col('session_results')
+        .find(
+          { edited: true, updated_at: { $gt: sinceDate } },
+          { projection: { _id: 1, metadata_id: 1, edited_values: 1, updated_at: 1 } },
+        )
+        .sort({ updated_at: 1 })
+        .limit(500)
+        .toArray();
+
+      if (!edited.length) return { latestAt: null, hasNew: false };
+
+      // Track the latest updated_at seen to advance the bookmark (even for non-alertable edits).
+      const latestAt = Math.max(...edited.map((s) => (s.updated_at instanceof Date ? s.updated_at.getTime() : 0)));
+
+      const metaIds = [...new Set(edited.map((s) => s.metadata_id).filter(Boolean))];
+      const metaDocs = await col('metadata')
+        .find(
+          { _id: { $in: metaIds } },
+          { projection: { _id: 1, env_id: 1, request_id: 1, client: 1, colors: 1 } },
+        )
+        .toArray();
+      const metaById = new Map(metaDocs.map((m) => [String(m._id), m]));
+
+      const now = new Date();
+      const ops = [];
+
+      for (const sr of edited) {
+        const meta = metaById.get(String(sr.metadata_id));
+        if (!meta?.colors || !meta.env_id) continue;
+
+        const ev = sr.edited_values ?? {};
+        const greenFields = FIELDS.filter((f) => ev[f] != null && meta.colors[f] === 'green');
+        if (!greenFields.length) continue;
+
+        ops.push({
+          updateOne: {
+            filter: { session_result_id: sr._id },
+            update: {
+              $setOnInsert: {
+                session_result_id: sr._id,
+                created_at: now,
+                env_id: String(meta.env_id),
+                request_id: meta.request_id != null ? String(meta.request_id) : '',
+                client: String(meta.client ?? ''),
+                fields: greenFields,
+                dismissed_by: [],
+              },
+            },
+            upsert: true,
+          },
+        });
+      }
+
+      if (!ops.length) return { latestAt, hasNew: false };
+      const result = await col('alerts').bulkWrite(ops, { ordered: false });
+      return { latestAt, hasNew: result.upsertedCount > 0 };
+    },
+
+    /** List undismissed alerts visible to this user, newest first. */
+    async list(user, { page = 1, pageSize = 20 } = {}) {
+      const s = await scope(user.id);
+      const filter = { dismissed_by: { $ne: String(user.id) } };
+      if (!s.superAdmin && s.clientKeys) filter.client = { $in: [...s.clientKeys] };
+
+      const [total, items] = await Promise.all([
+        col('alerts').countDocuments(filter),
+        col('alerts').find(filter).sort({ created_at: -1 }).skip((page - 1) * pageSize).limit(pageSize).toArray(),
+      ]);
+
+      return {
+        total,
+        page,
+        pageSize,
+        items: items.map((d) => ({
+          id: String(d._id),
+          requestId: d.request_id ?? '',
+          envId: String(d.env_id ?? ''),
+          fields: Array.isArray(d.fields) ? d.fields : [],
+          clientName: d.client ?? '',
+          createdAt: (d.created_at instanceof Date ? d.created_at : new Date()).toISOString(),
+        })),
+      };
+    },
+
+    /** Mark alert dismissed for this user (per-user, not global). */
+    async dismissForUser(alertId, userId) {
+      await col('alerts').updateOne(
+        { _id: new ObjectId(alertId) },
+        { $addToSet: { dismissed_by: String(userId) } },
+      );
+    },
+
+    /** Watch alerts collection for inserts (Change Stream). Requires replica set. */
+    watchInserts(onInsert) {
+      const stream = col('alerts').watch([{ $match: { operationType: 'insert' } }]);
+      stream.on('change', () => onInsert(Date.now()));
+      stream.on('error', (e) => console.warn(`[alerts] stream error: ${e.message}`));
+      return stream;
     },
   },
 };

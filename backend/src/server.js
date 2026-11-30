@@ -1,6 +1,7 @@
 import cors from 'cors';
 import { RENEW_HEADER } from './middleware/auth.js';
 import adminRouter from './routes/admin.js';
+import alertsRouter from './routes/alerts.js';
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -34,6 +35,7 @@ base.use('/api/auth', authRouter);
 base.use('/api/documents', documentsRouter);
 base.use('/api/admin', adminRouter);
 base.use('/api/live', liveRouter);
+base.use('/api/alerts', alertsRouter);
 base.use('/api/upload_client_revalidate_data', uploadRouter);
 
 // Single-image deploy: serve the built frontend (set STATIC_DIR, e.g. in Docker) with SPA fallback.
@@ -65,6 +67,9 @@ await repo.init();
 // Split team assigner: always on (new captures divided even when nobody has the site open).
 const split = env.DATA_SOURCE === 'mongo' ? await import('./repos/split.js') : null;
 await split?.startAssigner();
+// Confidence alert worker: always on (alerts generated even when no browser is open).
+const { startAlertWorker, stopAlertWorker } = await import('./services/alerts.js');
+await startAlertWorker();
 if (!sasConfigured) console.warn('[sas] Azure not configured — image refs returned unsigned');
 
 const server = app.listen(env.PORT, '0.0.0.0', () => console.log(`API listening on :${env.PORT}`));
@@ -73,6 +78,7 @@ const shutdown = async (sig) => {
   console.log(`${sig} — shutting down`);
   closeLive();
   split?.stopAssigner();
+  stopAlertWorker();
   server.close();
   await repo.close();
   process.exit(0);

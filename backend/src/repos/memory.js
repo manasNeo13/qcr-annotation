@@ -180,4 +180,12 @@ export const memoryRepo = {
       return { inserted: 0, updated: records.length, skipped: 0 };
     },
   },
+
+  alerts: {
+    async ensureIndexes() {},
+    async processEdits() { return { latestAt: null, hasNew: false }; },
+    async list() { return { items: [], total: 0, page: 1, pageSize: 20 }; },
+    async dismissForUser() {},
+    watchInserts() { throw new Error('Change streams not available in memory mode'); },
+  },
 };

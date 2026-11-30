@@ -33,6 +33,7 @@ import type {
   UploadResult,
   ApproveSource,
   AccuracyReport,
+  AlertsResponse,
 } from '../types';
 import { request, uploadRequest, USE_MOCK } from './client';
 import { mockApi } from './mock';
@@ -126,6 +127,14 @@ const real = {
     form.append('file', file);
     return uploadRequest<UploadResult>('/upload_client_revalidate_data', form);
   },
+
+  /** List undismissed confidence alerts for the current user. */
+  getAlerts: (page = 1, pageSize = 20) =>
+    request<AlertsResponse>(`/alerts?page=${page}&pageSize=${pageSize}`),
+
+  /** Dismiss an alert for the current user (per-user, not global). */
+  dismissAlert: (id: string) =>
+    request<void>(`/alerts/${encodeURIComponent(id)}/dismiss`, { method: 'POST' }),
 };
 
 export const api = USE_MOCK ? mockApi : real;
