@@ -2,6 +2,7 @@ import { useSearchParams } from 'react-router-dom';
 import { Box, Paper, Tab, Tabs } from '@mui/material';
 import AuditTab from '../components/admin/AuditTab';
 import RolesTab from '../components/admin/RolesTab';
+import SecurityTab from '../components/admin/SecurityTab';
 import SplitTeamTab from '../components/admin/SplitTeamTab';
 import UsersTab from '../components/admin/UsersTab';
 import PageBreadcrumbs from '../components/PageBreadcrumbs';
@@ -12,6 +13,7 @@ const TABS = [
   { key: 'roles', label: 'Roles & permissions' },
   { key: 'split', label: 'Split team' },
   { key: 'log', label: 'Change log' },
+  { key: 'security', label: 'Security' },
 ] as const;
 type TabKey = (typeof TABS)[number]['key'];
 
@@ -39,6 +41,7 @@ export default function UsersPage() {
         {tab === 'roles' && <RolesTab />}
         {tab === 'split' && <SplitTeamTab />}
         {tab === 'log' && <AuditTab />}
+        {tab === 'security' && <SecurityTab />}
       </Paper>
     </Box>
   );

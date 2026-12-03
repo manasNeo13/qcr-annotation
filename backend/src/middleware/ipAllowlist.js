@@ -1,75 +1,146 @@
-
+/**
+ * IP allowlist middleware — DB-backed, UI-manageable.
+ *
+ * Config is stored in MongoDB `security` collection (_id = 'ip_allowlist').
+ * When `enabled = false` (the default), all IPs pass through.
+ * When `enabled = true`, only IPs/CIDRs in `entries[]` are allowed.
+ *
+ * The DB config is cached for 30 s (stale-while-revalidate) so there is
+ * no DB hit on every request. Calling invalidateAllowlistCache() (done by
+ * the security route after every write) forces the next request to reload
+ * immediately.
+ *
+ * Fallback: if the DB is unavailable, the middleware fails open (allows all)
+ * and logs a warning — a DB outage should not lock everyone out.
+ *
+ * Env var ALLOWED_IPS is still supported as a fallback when no DB config
+ * document exists yet (e.g. first deploy before an admin visits the UI).
+ *
+ * Localhost (127.0.0.1 / ::1) is always allowed regardless of the config.
+ */
 import ipaddr from 'ipaddr.js';
 
-// ── Parse allowlist once at startup ──────────────────────────────────────
-function parseAllowlist(raw) {
-  if (!raw?.trim()) return null; // null = disabled (allow all)
-  const entries = raw.split(',').map((s) => s.trim()).filter(Boolean);
+// ── IP parsing helpers ────────────────────────────────────────────────────
+function parseEntries(entries = []) {
   const list = [];
-  for (const entry of entries) {
+  for (const e of entries) {
+    if (!e?.value) continue;
     try {
-      if (entry.includes('/')) {
-        list.push({ type: 'cidr', cidr: ipaddr.parseCIDR(entry) });
+      if (e.value.includes('/')) {
+        list.push({ type: 'cidr', cidr: ipaddr.parseCIDR(e.value) });
       } else {
-        list.push({ type: 'ip', addr: ipaddr.parse(entry) });
+        list.push({ type: 'ip', addr: ipaddr.parse(e.value) });
       }
     } catch {
-      console.warn(`[allowlist] Invalid entry ignored: "${entry}"`);
+      console.warn(`[allowlist] Cannot parse entry "${e.value}" — skipped`);
     }
   }
-  return list.length ? list : null;
+  return list;
 }
 
-// ── IP check ──────────────────────────────────────────────────────────────
-function isAllowed(ip, list) {
-  if (!ip) return false;
+/** Parse comma-separated env-var string (legacy fallback). null = not set. */
+function parseEnvVar(raw) {
+  if (!raw?.trim()) return null;
+  return parseEntries(
+    raw.split(',').map((s) => ({ value: s.trim() })).filter((e) => e.value),
+  );
+}
 
+function isAllowed(ip, parsedList) {
+  if (!ip || !parsedList) return false;
   let parsed;
-  try {
-    parsed = ipaddr.parse(ip);
-  } catch {
-    return false;
-  }
+  try { parsed = ipaddr.parse(ip); } catch { return false; }
 
-  // Normalize IPv4-mapped IPv6 addresses (::ffff:192.168.x.x → 192.168.x.x)
-  // so that IPv4 CIDR rules match even when the socket delivers IPv6.
+  // Normalize ::ffff:x.x.x.x → IPv4 so IPv4 CIDR rules match dual-stack sockets.
   if (parsed.kind() === 'ipv6' && parsed.isIPv4MappedAddress()) {
     parsed = parsed.toIPv4Address();
   }
 
-  // Localhost is always trusted regardless of the allowlist.
   const str = parsed.toString();
-  if (str === '127.0.0.1' || str === '::1') return true;
+  if (str === '127.0.0.1' || str === '::1') return true; // localhost always trusted
 
-  for (const entry of list) {
+  for (const entry of parsedList) {
     try {
-      if (entry.type === 'ip') {
-        if (str === entry.addr.toString()) return true;
-      } else {
-        // match() throws if address kind (IPv4/IPv6) differs from CIDR kind.
-        if (parsed.match(entry.cidr)) return true;
-      }
-    } catch {
-      // Kind mismatch → this entry doesn't apply to this address family.
-    }
+      if (entry.type === 'ip'   && str === entry.addr.toString()) return true;
+      if (entry.type === 'cidr' && parsed.match(entry.cidr))      return true;
+    } catch { /* kind mismatch (IPv4 vs IPv6 range) → not a match */ }
   }
   return false;
 }
 
-// ── Module-level setup (runs once) ───────────────────────────────────────
-const allowlist = parseAllowlist(process.env.ALLOWED_IPS);
+/** Validate a single IP or CIDR string. Returns error message or null. */
+export function validateIpEntry(value) {
+  if (!value?.trim()) return 'Enter an IP address or CIDR range';
+  try {
+    if (value.includes('/')) ipaddr.parseCIDR(value);
+    else ipaddr.parse(value);
+    return null;
+  } catch {
+    return `"${value}" is not a valid IP address or CIDR range`;
+  }
+}
 
-if (allowlist) {
-  console.log(`[allowlist] IP restriction active — ${allowlist.length} entr${allowlist.length === 1 ? 'y' : 'ies'}`);
-} else {
-  console.warn('[allowlist] ALLOWED_IPS not set — all source IPs permitted');
+// ── DB-backed cache ───────────────────────────────────────────────────────
+const CACHE_TTL = 30_000;
+let cache = null;    // { enabled, parsedEntries, at }
+let pending = null;  // in-flight promise (avoid thundering herd on cold start)
+
+async function fetchFromDb() {
+  try {
+    const { getDb } = await import('../repos/mongo.js');
+    const db = getDb();
+    if (!db) return null; // DB not ready yet (early startup)
+    const doc = await db.collection('security').findOne({ _id: 'ip_allowlist' });
+    if (!doc) {
+      // No DB config yet → check env var fallback.
+      const envEntries = parseEnvVar(process.env.ALLOWED_IPS);
+      return envEntries ? { enabled: true, parsedEntries: envEntries } : { enabled: false, parsedEntries: [] };
+    }
+    return { enabled: !!doc.enabled, parsedEntries: parseEntries(doc.entries) };
+  } catch (e) {
+    console.warn(`[allowlist] DB load failed — failing open: ${e.message}`);
+    return null; // fail open on DB error
+  }
+}
+
+async function getConfig() {
+  if (cache) {
+    if (Date.now() - cache.at > CACHE_TTL) {
+      // Stale: serve existing cache, refresh in background.
+      if (!pending) {
+        pending = fetchFromDb()
+          .then((cfg) => { if (cfg) cache = { ...cfg, at: Date.now() }; })
+          .catch(() => null)
+          .finally(() => { pending = null; });
+      }
+    }
+    return cache;
+  }
+  // Cold start: must wait for the first load.
+  if (!pending) {
+    pending = fetchFromDb()
+      .then((cfg) => { if (cfg) cache = { ...cfg, at: Date.now() }; })
+      .catch(() => null)
+      .finally(() => { pending = null; });
+  }
+  await pending;
+  return cache;
+}
+
+/** Call after every DB write so the change takes effect on the next request. */
+export function invalidateAllowlistCache() {
+  cache = null;
 }
 
 // ── Middleware ────────────────────────────────────────────────────────────
-export function ipAllowlist(req, res, next) {
-  if (!allowlist) return next();                   // disabled → pass through
-  if (isAllowed(req.ip, allowlist)) return next(); // IP on the list → pass through
-  // Log the blocked attempt (req.ip is the real IP when trust proxy is set).
+export async function ipAllowlist(req, res, next) {
+  const config = await getConfig();
+
+  // No config loaded (DB down at startup) or allowlist disabled → allow all.
+  if (!config || !config.enabled) return next();
+
+  if (isAllowed(req.ip, config.parsedEntries)) return next();
+
   console.warn(`[allowlist] Blocked ${req.ip} → ${req.method} ${req.path}`);
   res.status(403).json({ message: 'Access denied' });
 }

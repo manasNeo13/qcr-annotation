@@ -10,6 +10,7 @@ export const ADMIN_KEYS = {
   clients: ['admin', 'clients'] as const,
   audit: ['admin', 'audit'] as const,
   split: ['admin', 'split'] as const,
+  security: ['admin', 'security'] as const,
 };
 
 /** Role key → info lookup. */

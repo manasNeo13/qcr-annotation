@@ -16,7 +16,7 @@
  *   POST   /admin/split/divide { fromDay,toDay,dry } → SplitDivideResult (dry = preview)
  *   POST   /admin/split/move { from,to,fromDay,toDay } → SplitOverview + { moved }
  */
-import type { AdminUser, AdminUserInput, AuditEntry, Paged, RoleInfo, SplitDivideResult, SplitOverview, StoreOption } from '../types';
+import type { AdminUser, AdminUserInput, AllowlistConfig, AuditEntry, Paged, RoleInfo, SplitDivideResult, SplitOverview, StoreOption } from '../types';
 import type { Permission } from '../utils/permissions';
 import { request } from './client';
 
@@ -63,4 +63,13 @@ export const adminApi = {
   divideSplit: (body: { fromDay: string; toDay: string; dry: boolean }) =>
     request<SplitDivideResult>('/admin/split/divide', json('POST', body)),
   audit: (page: number, pageSize: number) => request<Paged<AuditEntry>>(`/admin/audit?page=${page}&pageSize=${pageSize}`),
+  security: {
+    getConfig: () => request<AllowlistConfig>('/admin/security/allowlist'),
+    setEnabled: (enabled: boolean) =>
+      request<AllowlistConfig>('/admin/security/allowlist', json('PATCH', { enabled })),
+    addEntry: (value: string, label: string) =>
+      request<AllowlistConfig>('/admin/security/allowlist/entries', json('POST', { value, label })),
+    removeEntry: (id: string) =>
+      request<AllowlistConfig>(`/admin/security/allowlist/entries/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  },
 };

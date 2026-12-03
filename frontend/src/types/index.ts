@@ -459,3 +459,19 @@ export interface AlertsResponse {
   page: number;
   pageSize: number;
 }
+
+export interface AllowlistEntry {
+  id: string;
+  value: string;
+  label: string;
+  createdAt: string;
+  createdBy: string;
+}
+
+export interface AllowlistConfig {
+  _id: string;
+  enabled: boolean;
+  entries: AllowlistEntry[];
+  updatedAt?: string;
+  updatedBy?: string;
+}
