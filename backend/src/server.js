@@ -1,4 +1,5 @@
 import cors from 'cors';
+import helmet from 'helmet';
 import { RENEW_HEADER } from './middleware/auth.js';
 import { apiLimiter, loginLimiter } from './middleware/rateLimit.js';
 import adminRouter from './routes/admin.js';
@@ -19,6 +20,49 @@ import { sasConfigured } from './services/sas.js';
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
+
+// ── Security headers ──────────────────────────────────────────────────────
+// Azure Blob domain for signed image URLs (empty string = not configured → omitted from CSP).
+const azureImgSrc = env.AZURE_STORAGE_ACCOUNT
+  ? [`https://${env.AZURE_STORAGE_ACCOUNT}.blob.core.windows.net`]
+  : [];
+
+app.use(
+  helmet({
+    // Content-Security-Policy — locks down what the browser is allowed to load.
+    // style-src includes 'unsafe-inline': MUI / Emotion injects CSS at runtime (no way around this without nonces).
+    // img-src includes blob: (canvas thumbnails) and Azure Blob for signed product images.
+    // frame-ancestors 'none' replaces X-Frame-Options: DENY (both are set by helmet).
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc:    ["'self'"],
+        scriptSrc:     ["'self'"],
+        styleSrc:      ["'self'", "'unsafe-inline'"],
+        imgSrc:        ["'self'", 'data:', 'blob:', ...azureImgSrc],
+        connectSrc:    ["'self'"],
+        fontSrc:       ["'self'", 'data:'],
+        objectSrc:     ["'none'"],
+        frameAncestors:["'none'"],
+        baseUri:       ["'self'"],
+        formAction:    ["'self'"],
+      },
+    },
+    // HSTS: tell browsers to only ever use HTTPS for 1 year (reverse proxy terminates TLS).
+    strictTransportSecurity: {
+      maxAge: 365 * 24 * 60 * 60,
+      includeSubDomains: true,
+      preload: true,
+    },
+    // COEP off: app loads images from Azure Blob (cross-origin); require-corp would block them
+    // unless every Azure response carried Cross-Origin-Resource-Policy headers.
+    crossOriginEmbedderPolicy: false,
+    referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
+    // X-Frame-Options: DENY — belt-and-suspenders alongside CSP frame-ancestors for older browsers.
+    frameguard: { action: 'deny' },
+    // X-Content-Type-Options: nosniff, X-DNS-Prefetch-Control: off, etc. enabled by default.
+  }),
+);
+
 app.use(cors({ exposedHeaders: [RENEW_HEADER] })); // Bearer-token auth, no cookies → any origin OK
 app.use(express.json({ limit: '1mb' }));
 // API = per-user, token-bearing data → never cache. A cached 304 replays an old X-Session-Token
