@@ -77,6 +77,7 @@
 .nq-btn:disabled { opacity: .6; pointer-events: none; }
 
 .nq-alert { background: #fff5f5; color: #a20e00; border: 1px solid #fecaca; border-radius: 8px; padding: 10px 14px; font-size: 14px; margin-bottom: 16px; }
+.nq-alert-sub { margin-top: 6px; font-size: 13px; line-height: 1.45; }
 .nq-demo { margin-top: 20px; padding: 12px 14px; border-radius: 8px; background: var(--brand-soft); color: var(--brand-dark); font-size: 13.5px; border: 1px solid var(--brand-100); }
 
 .nq-signal { width: 7px; height: 7px; border-radius: 50%; background: var(--brand); box-shadow: 0 0 0 4px rgba(0,172,105,.15); animation: nqPulse 2s infinite; }

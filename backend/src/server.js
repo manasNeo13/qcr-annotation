@@ -15,6 +15,7 @@ import authRouter from './routes/auth.js';
 import documentsRouter from './routes/documents.js';
 import healthRouter from './routes/health.js';
 import liveRouter from './routes/live.js';
+import plotsRouter from './routes/plots.js';
 import uploadRouter from './routes/upload.js';
 import { closeAll as closeLive } from './services/live.js';
 import { sasConfigured } from './services/sas.js';
@@ -41,16 +42,16 @@ app.use(
     // frame-ancestors 'none' replaces X-Frame-Options: DENY (both are set by helmet).
     contentSecurityPolicy: {
       directives: {
-        defaultSrc:    ["'self'"],
-        scriptSrc:     ["'self'"],
-        styleSrc:      ["'self'", "'unsafe-inline'"],
-        imgSrc:        ["'self'", 'data:', 'blob:', ...azureImgSrc],
-        connectSrc:    ["'self'"],
-        fontSrc:       ["'self'", 'data:'],
-        objectSrc:     ["'none'"],
-        frameAncestors:["'none'"],
-        baseUri:       ["'self'"],
-        formAction:    ["'self'"],
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'"],
+        styleSrc: ["'self'", "'unsafe-inline'"],
+        imgSrc: ["'self'", 'data:', 'blob:', ...azureImgSrc],
+        connectSrc: ["'self'"],
+        fontSrc: ["'self'", 'data:'],
+        objectSrc: ["'none'"],
+        frameAncestors: ["'none'"],
+        baseUri: ["'self'"],
+        formAction: ["'self'"],
       },
     },
     // HSTS: tell browsers to only ever use HTTPS for 1 year (reverse proxy terminates TLS).
@@ -90,6 +91,7 @@ base.use('/api/admin', adminRouter);
 base.use('/api/admin/security', securityRouter);
 base.use('/api/live', liveRouter);
 base.use('/api/alerts', alertsRouter);
+base.use('/api/plots', plotsRouter);
 base.use('/api/upload_client_revalidate_data', uploadRouter);
 
 // Single-image deploy: serve the built frontend (set STATIC_DIR, e.g. in Docker) with SPA fallback.
@@ -110,10 +112,12 @@ app.use((req, res) => res.status(404).json({ message: 'Not found' }));
 // eslint-disable-next-line no-unused-vars
 app.use((err, req, res, next) => {
   const status = err.status || err.statusCode || 500;
-  if (status >= 500) console.error(err);  res.status(status).json({
+  if (status >= 500) console.error(err); res.status(status).json({
     message: status >= 500 ? 'Internal server error' : err.message || 'Request failed',
     ...(err.details && { errors: err.details }),
     ...(status < 500 && typeof err.code === 'string' && { code: err.code }),
+    // Sign-in limits: tries left / lock countdown (login page).
+    ...(status < 500 && err.login && { login: err.login }),
   });
 });
 

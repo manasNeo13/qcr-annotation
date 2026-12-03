@@ -7,7 +7,7 @@ export const signToken = (user) =>
   jwt.sign(
     { name: user.name, email: user.email, role: user.role, ...(user.mustChangePassword ? { pwc: true } : {}) },
     env.JWT_SECRET,
-    { subject: user.id, expiresIn: env.JWT_EXPIRES_IN },
+    { subject: user.id, expiresIn: env.JWT_EXPIRES_IN, algorithm: 'HS256' },
   );
 
 /** Response header carrying a renewed token (sliding 8h idle timeout). */
@@ -21,7 +21,7 @@ function authenticate(req, res, next, allowPendingPassword) {
   if (scheme !== 'Bearer' || !token) return next(new HttpError(401, 'Not signed in'));
   let p;
   try {
-    p = jwt.verify(token, env.JWT_SECRET);
+    p = jwt.verify(token, env.JWT_SECRET, { algorithms: ['HS256'] });
   } catch {
     return next(new HttpError(401, 'Session expired — sign in again'));
   }

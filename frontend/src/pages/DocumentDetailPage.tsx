@@ -1,4 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+/**
+ * Capture page (stream layout): video (stream captures) or photos on the left with "Your reading" boxes under it;
+ * Metadata and GRN Data hidden on the right until opened, so the reader types what they see first.
+ * Old captures without a stream → photos only.
+ */
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link as RouterLink, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import toast from 'react-hot-toast';
@@ -12,55 +17,88 @@ import {
   DialogContent,
   DialogTitle,
   IconButton,
+  InputAdornment,
   Paper,
   Skeleton,
+  TextField,
+  ToggleButton,
+  ToggleButtonGroup,
   Tooltip,
   Typography,
 } from '@mui/material';
 import ArrowBackIcon from '@mui/icons-material/ArrowBack';
-import EditIcon from '@mui/icons-material/EditOutlined';
 import CheckIcon from '@mui/icons-material/Check';
 import ChevronLeftIcon from '@mui/icons-material/ChevronLeft';
 import ChevronRightIcon from '@mui/icons-material/ChevronRight';
 import ArrowForwardIcon from '@mui/icons-material/ArrowForward';
 import KeyboardIcon from '@mui/icons-material/KeyboardOutlined';
+import VideocamIcon from '@mui/icons-material/VideocamOutlined';
+import PhotoIcon from '@mui/icons-material/PhotoLibraryOutlined';
 import { api } from '../api';
-import { ApiError } from '../api/client';
-import { useLive } from '../live/LiveContext';
 import { useAuth } from '../auth/AuthContext';
 import { useAccess } from '../auth/useAccess';
 import ApproveControl from '../components/ApproveControl';
-import GrnPanel from '../components/GrnPanel';
 import HistoryPanel from '../components/HistoryPanel';
 import ImageViewer from '../components/ImageViewer';
-import MetadataForm from '../components/MetadataForm';
+import RevealPanel, { type RevealRow } from '../components/RevealPanel';
 import StatusChip from '../components/StatusChip';
+import StreamPlayer, { type StreamPlayerHandle } from '../components/StreamPlayer';
 import PageBreadcrumbs, { type Crumb } from '../components/PageBreadcrumbs';
 import { accuracyPath, readDay, readFilter, statsPath } from '../hooks/useListState';
 import type { ApproveSource, DocMetadata, DocumentItem } from '../types';
 import { annotationPath, batchLabel, eanLabel } from '../utils/annotation';
 import { formatDate, formatDateTime, formatMRP } from '../utils/format';
-import type { MetadataFormValues } from '../utils/validation';
+import { metadataSchema } from '../utils/validation';
 import { colors } from '../theme';
 
-const FORM_ID = 'metadata-form';
 const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
 const MOD = isMac ? '⌘' : 'Ctrl';
 
 const SHORTCUTS: [string, string][] = [
   ['← / →', 'Previous / next capture'],
-  ['E', 'Edit'],
+  ['E', 'Type your reading (first box)'],
+  ['V', 'Switch video / photos'],
+  ['Space', 'Play / pause video'],
+  ['M / G', 'Show / hide Metadata / GRN Data'],
   ['Enter', 'Approve metadata'],
   ['Shift + Enter', 'Approve GRN data'],
-  [`${MOD} + S`, 'Submit'],
-  [`${MOD} + Enter`, 'Submit & next (next capture opens in edit mode)'],
-  ['Esc', 'Cancel edit · back to list'],
+  [`${MOD} + S`, 'Submit values'],
+  [`${MOD} + Enter`, 'Submit values & next capture'],
+  ['Esc', 'Leave the box · back to list'],
   ['?', 'Show shortcuts'],
 ];
 
-/** Same values/version/history → nothing new to show. */
-const sameDoc = (a: DocumentItem, b: DocumentItem) =>
-  JSON.stringify([a.metadata, a.version, a.history.length]) === JSON.stringify([b.metadata, b.version, b.history.length]);
+/* ---------- reading (typed values) ---------- */
+
+type Key = 'mrp' | 'batch' | 'exp' | 'mfd';
+type Vals = Record<Key, string>;
+const EMPTY: Vals = { mrp: '', batch: '', exp: '', mfd: '' };
+const FIELDS: { key: Key; label: string; meta: keyof DocMetadata }[] = [
+  { key: 'mrp', label: 'MRP', meta: 'mrp' },
+  { key: 'batch', label: 'Batch number', meta: 'batchNumber' },
+  { key: 'exp', label: 'Expiry date', meta: 'expiryDate' },
+  { key: 'mfd', label: 'Manufacturing date', meta: 'mfgDate' },
+];
+
+/** Same meaning? MRP ±0.01, batch ignores spaces/case, dates by day. */
+function same(k: Key, a: unknown, b: unknown) {
+  const s = (v: unknown) => (v == null ? '' : String(v).trim());
+  if (!s(a) || !s(b)) return s(a) === s(b);
+  if (k === 'mrp') return Math.abs(Number(s(a)) - Number(s(b))) < 0.01;
+  if (k === 'batch') return s(a).replace(/\s+/g, '').toUpperCase() === s(b).replace(/\s+/g, '').toUpperCase();
+  return s(a).slice(0, 10) === s(b).slice(0, 10);
+}
+const show = (k: Key, v: unknown) => {
+  if (v == null || String(v).trim() === '') return '';
+  if (k === 'mrp') return formatMRP(Number(v));
+  if (k === 'exp' || k === 'mfd') return formatDate(String(v));
+  return String(v);
+};
+const metaVal = (m: DocMetadata, k: Key) => m[FIELDS.find((f) => f.key === k)!.meta];
+
+/** Media height: video / photos + the 4 boxes fit without scrolling. */
+const AMBER = { bg: '#fffbeb', border: '#fcd34d', value: '#b45309' };
+const STAGE_H = { xs: '36vh', md: 'clamp(240px, calc(100dvh - 420px), 620px)' };
 
 function ShortcutsDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   return (
@@ -208,7 +246,7 @@ function JumpBox({ serial, total, onJump }: { serial: number | null; total: numb
   );
 }
 
-/** Remount per id → edit state resets on prev/next. */
+/** Remount per id → typed values / open panels reset on prev/next. */
 export default function DocumentDetailPage() {
   const { id = '' } = useParams();
   return <DocumentDetail key={id} id={id} />;
@@ -254,35 +292,30 @@ function DocumentDetail({ id }: { id: string }) {
       ? [{ label: 'Edit Stats', to: backTo }, { label: 'Capture' }]
       : fromAccuracy
         ? [{ label: 'Accuracy', to: backTo }, { label: 'Capture' }]
-      : [{ label: 'Annotation Table', to: backTo }, { label: 'Capture' }];
+        : [{ label: 'Annotation Table', to: backTo }, { label: 'Capture' }];
   const qc = useQueryClient();
   const { user } = useAuth();
   const { can } = useAccess();
   const canEditCaptures = can('edit_capture');
-  // "Submit & next" opens the next capture already in edit mode.
-  const navState = location.state as { edit?: boolean; full?: boolean } | null;
-  const [editing, setEditing] = useState(() => !!navState?.edit);
-  // Full-screen image stays open while stepping through captures.
+  // Full-screen photo + video/photos choice stay while stepping through captures.
+  const navState = location.state as { full?: boolean; mode?: 'video' | 'images'; focus?: boolean } | null;
   const [full, setFull] = useState(() => !!navState?.full);
   const fullRef = useRef(full);
   useEffect(() => {
     fullRef.current = full;
   }, [full]);
-  // Unsaved values follow the form between page and full screen.
-  const [draft, setDraft] = useState<MetadataFormValues | null>(null);
-  const draftRef = useRef<MetadataFormValues | null>(null);
-  const onDraftChange = useCallback((v: MetadataFormValues | null) => {
-    draftRef.current = v;
-  }, []);
-  const toggleFull = useCallback((open: boolean) => {
-    setDraft(draftRef.current); // remounted form restores it
-    setFull(open);
-  }, []);
   const [help, setHelp] = useState(false);
+
+  // Typed reading + which hidden panels are open.
+  const [vals, setVals] = useState<Vals>(EMPTY);
+  const [errs, setErrs] = useState<Partial<Record<Key, string>>>({});
+  const [open, setOpen] = useState({ meta: false, grn: false });
+  const [sent, setSent] = useState(false);
+  const firstRef = useRef<HTMLInputElement>(null);
   const afterSave = useRef<'next' | null>(null);
-  const [remote, setRemote] = useState<null | { kind: 'changed'; fresh: DocumentItem } | { kind: 'deleted' }>(null);
-  const [dirty, setDirty] = useState(false);
-  const onDirtyChange = useCallback((d: boolean) => setDirty(d), []);
+  const player = useRef<StreamPlayerHandle>(null);
+  const filled = FIELDS.filter((f) => vals[f.key].trim()).length;
+  const dirty = filled > 0 && !sent;
 
   const {
     data: doc,
@@ -294,13 +327,34 @@ function DocumentDetail({ id }: { id: string }) {
     queryKey: ['document', id],
     queryFn: () => api.getDocument(id),
   });
+  const frames = doc?.stream?.frames;
+  const hasVideo = !!frames?.length;
+  const [mode, setMode] = useState<'video' | 'images'>(() => navState?.mode ?? 'video');
+  const media = hasVideo ? mode : 'images';
   // New scan without a saved result → nothing to edit.
   const canEdit = canEditCaptures && !doc?.noResult;
-  const canApprove = canEdit && !editing && remote?.kind !== 'deleted';
-  // "Submit & next" may land on such a scan → leave edit mode.
+  const canApprove = canEdit && !dirty;
+
+  // "Submit & next" → cursor straight into the first box.
+  const loaded = !!doc;
   useEffect(() => {
-    if (doc?.noResult) setEditing(false);
-  }, [doc?.noResult]);
+    if (navState?.focus && loaded) firstRef.current?.focus();
+  }, [navState?.focus, loaded]);
+
+  const navRef = useRef<Awaited<ReturnType<typeof api.getNeighbors>> | undefined>(undefined);
+  const modeRef = useRef(mode);
+  useEffect(() => {
+    modeRef.current = mode;
+  }, [mode]);
+
+  /** Open another capture of this list (focus = cursor in the first box). */
+  const openCapture = useCallback(
+    (target: string, focus = false) =>
+      navigate(`/documents/${encodeURIComponent(target)}${listSearch ? `?${listSearch}` : ''}`, {
+        state: { focus, full: fullRef.current, mode: modeRef.current },
+      }),
+    [navigate, listSearch],
+  );
 
   const mutation = useMutation({
     mutationFn: (m: DocMetadata) => api.updateDocument(id, m, user?.name || user?.email || 'unknown'),
@@ -309,12 +363,9 @@ function DocumentDetail({ id }: { id: string }) {
       qc.invalidateQueries({ queryKey: ['documents'] });
       qc.invalidateQueries({ queryKey: ['groups'] });
       qc.invalidateQueries({ queryKey: ['edit-stats'] });
-      setEditing(false);
-      setDirty(false);
-      setRemote(null);
-      setDraft(null);
-      draftRef.current = null;
-      toast.success('Metadata updated');
+      setSent(true);
+      setOpen({ meta: true, grn: true }); // compare what was typed
+      toast.success('Values saved');
       const next = navRef.current?.nextId;
       if (afterSave.current === 'next' && next) openCapture(next, true);
       afterSave.current = null;
@@ -342,6 +393,9 @@ function DocumentDetail({ id }: { id: string }) {
     queryKey: ['neighbors', id, filter],
     queryFn: () => api.getNeighbors(id, filter),
   });
+  useEffect(() => {
+    navRef.current = nav;
+  }, [nav]);
 
   // Warm next/prev capture + their neighbors so stepping feels instant.
   const filterKey = JSON.stringify(filter);
@@ -354,81 +408,102 @@ function DocumentDetail({ id }: { id: string }) {
     }
   }, [nav?.nextId, nav?.prevId, filterKey, qc]);
 
-  const navRef = useRef(nav);
-  useEffect(() => {
-    navRef.current = nav;
-  }, [nav]);
-
-  /** Open another capture of this list (edit = straight into edit mode). */
-  const openCapture = useCallback(
-    (target: string, edit = false) =>
-      navigate(`/documents/${encodeURIComponent(target)}${listSearch ? `?${listSearch}` : ''}`, {
-        state: { edit, full: fullRef.current },
-      }),
-    [navigate, listSearch],
-  );
-
   const go = useCallback(
     (target: string | null | undefined) => {
       if (!target) return;
-      if (editing && dirty && !window.confirm('Discard unsaved changes?')) return;
+      if (dirty && !window.confirm('Discard the values you typed?')) return;
       openCapture(target);
     },
-    [editing, dirty, openCapture],
+    [dirty, openCapture],
   );
 
-  /** Submit form; next = then open next capture in edit mode. Nothing changed + next → just move on. */
+  /** Typed boxes over current values (empty box keeps current) → same checks as the old edit form → save. */
   const submit = useCallback(
     (next: boolean) => {
-      if (mutation.isPending || remote?.kind === 'deleted') return;
-      if (!dirty) {
+      if (!doc || mutation.isPending || !canEdit) return;
+      if (!filled) {
+        if (next && nav?.nextId) return openCapture(nav.nextId, true);
+        toast.error('Type at least one value to submit');
+        firstRef.current?.focus();
+        return;
+      }
+      const m = doc.metadata;
+      const form = {
+        mfgDate: vals.mfd || m.mfgDate || '',
+        expiryDate: vals.exp || m.expiryDate || '',
+        batchNumber: vals.batch.trim() || m.batchNumber || '',
+        mrp: vals.mrp.trim() || (m.mrp == null ? '' : String(m.mrp)),
+      };
+      const res = metadataSchema.safeParse(form);
+      if (!res.success) {
+        const e: Partial<Record<Key, string>> = {};
+        for (const i of res.error.issues) {
+          const f = FIELDS.find((x) => x.meta === i.path[0]);
+          if (f && !e[f.key]) e[f.key] = i.message;
+        }
+        setErrs(e);
+        toast.error(Object.values(e)[0] ?? 'Check the values');
+        return;
+      }
+      setErrs({});
+      const meta: DocMetadata = {
+        mfgDate: form.mfgDate,
+        expiryDate: form.expiryDate,
+        batchNumber: form.batchNumber.trim().toUpperCase(),
+        mrp: form.mrp.trim() ? Math.round(Number(form.mrp) * 100) / 100 : null,
+      };
+      if (FIELDS.every((f) => same(f.key, metaVal(m, f.key), meta[f.meta]))) {
+        setSent(true);
+        setOpen({ meta: true, grn: true });
+        toast.success('Same as current values — nothing to save');
         if (next && nav?.nextId) openCapture(nav.nextId, true);
         return;
       }
       afterSave.current = next ? 'next' : null;
-      (document.getElementById(FORM_ID) as HTMLFormElement | null)?.requestSubmit();
+      mutation.mutate(meta);
     },
-    [dirty, mutation.isPending, remote?.kind, nav?.nextId, openCapture],
+    [doc, mutation, canEdit, filled, vals, nav?.nextId, openCapture],
   );
 
   const back = useCallback(() => {
-    if (editing && dirty && !window.confirm('Discard unsaved changes?')) return;
+    if (dirty && !window.confirm('Discard the values you typed?')) return;
     navigate(backTo);
-  }, [editing, dirty, navigate, backTo]);
+  }, [dirty, navigate, backTo]);
 
-  const cancel = useCallback(() => {
-    if (dirty && !window.confirm('Discard unsaved changes?')) return;
-    setEditing(false);
-    setDirty(false);
-    setDraft(null);
-    draftRef.current = null;
-  }, [dirty]);
-
-  // Keyboard (see SHORTCUTS). Ctrl/⌘ combos + Esc also work inside inputs; plain keys don't (typing).
+  // Keyboard (see SHORTCUTS). Ctrl/⌘ combos work inside boxes; plain keys don't (typing).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement;
       if (t.closest('[role=dialog]') && !t.closest('[data-viewer-full]')) return;
       const mod = e.ctrlKey || e.metaKey;
-      if (fullRef.current && e.key === 'Escape') return; // dialog closes itself, edits kept
-      if (editing) {
-        if (mod && e.key.toLowerCase() === 's') {
-          e.preventDefault();
-          submit(false);
-        } else if (mod && e.key === 'Enter') {
-          e.preventDefault();
-          submit(true);
-        } else if (e.key === 'Escape') {
-          e.preventDefault();
-          cancel();
-        }
+      if (fullRef.current && e.key === 'Escape') return; // full screen closes itself
+      if (mod && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        submit(false);
+        return;
+      }
+      if (mod && e.key === 'Enter') {
+        e.preventDefault();
+        submit(true);
+        return;
+      }
+      if (t.closest('input, textarea, select, [contenteditable=true]')) {
+        if (e.key === 'Escape') (t as HTMLInputElement).blur();
         return;
       }
       if (e.altKey || mod) return;
-      if (t.closest('input, textarea, select, [contenteditable=true]')) return;
+      const k = e.key.toLowerCase();
       if (e.key === 'ArrowLeft') go(nav?.prevId);
       else if (e.key === 'ArrowRight') go(nav?.nextId);
-      else if (e.key.toLowerCase() === 'e' && canEdit && doc && remote?.kind !== 'deleted') setEditing(true);
+      else if (k === 'e' && canEdit && doc) {
+        e.preventDefault();
+        firstRef.current?.focus();
+      } else if (e.key === ' ' && media === 'video' && !t.closest('button, a, [role=button], [role=slider]')) {
+        e.preventDefault();
+        player.current?.toggle();
+      } else if (k === 'v' && hasVideo) setMode((m) => (m === 'video' ? 'images' : 'video'));
+      else if (k === 'm') setOpen((o) => ({ ...o, meta: !o.meta }));
+      else if (k === 'g' && doc?.grnData) setOpen((o) => ({ ...o, grn: !o.grn }));
       else if (e.key === 'Escape') back();
       else if (e.key === '?') setHelp(true);
       else if (e.key === 'Enter' && !e.repeat && !t.closest('button, a, [role=button], [role=link]')) {
@@ -443,67 +518,43 @@ function DocumentDetail({ id }: { id: string }) {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [editing, go, nav?.prevId, nav?.nextId, submit, cancel, back, canEdit, doc, remote?.kind, canApprove, approveMut]);
+  }, [go, nav?.prevId, nav?.nextId, submit, back, canEdit, doc, canApprove, approveMut, media, hasVideo]);
 
-  // Live: this capture edited/deleted elsewhere (SDK, main app, another user).
-  const { subscribe } = useLive();
-  const liveRef = useRef({ doc, editing, dirty, pending: mutation.isPending });
-  useEffect(() => {
-    liveRef.current = { doc, editing, dirty, pending: mutation.isPending };
-  }, [doc, editing, dirty, mutation.isPending]);
-  useEffect(
-    () =>
-      subscribe(async (s) => {
-        if (s.kind !== 'changed' && !s.envs.includes(id)) return;
-        try {
-          const fresh = await api.getDocument(id);
-          const cur = liveRef.current;
-          if (!cur.doc || cur.pending || sameDoc(fresh, cur.doc)) return;
-          if (cur.editing && cur.dirty) {
-            setRemote({ kind: 'changed', fresh }); // don't wipe unsaved edits — ask
-          } else {
-            qc.setQueryData(['document', id], fresh);
-            toast('This capture was just updated elsewhere', { icon: '🔄' });
-          }
-        } catch (e) {
-          if (e instanceof ApiError && e.status === 404) {
-            setRemote({ kind: 'deleted' });
-            setEditing(false);
-          }
-        }
-      }),
-    [subscribe, id, qc],
-  );
-  const loadLatest = () => {
-    if (remote?.kind !== 'changed') return;
-    qc.setQueryData(['document', id], remote.fresh);
-    setDirty(false);
-    setDraft(null);
-    draftRef.current = null;
-    setRemote(null);
+  const setVal = (k: Key) => (e: { target: { value: string } }) => {
+    setSent(false);
+    setErrs((x) => ({ ...x, [k]: undefined }));
+    setVals((v) => ({ ...v, [k]: k === 'batch' ? e.target.value.toUpperCase() : e.target.value }));
   };
+
+  /** Hidden panel rows: value + tick / ! against what was typed. */
+  const rowsOf = useMemo(
+    () =>
+      (get: (k: Key) => unknown, extra?: (k: Key) => Partial<RevealRow>): RevealRow[] =>
+        FIELDS.map(({ key, label }) => {
+          const v = get(key);
+          const typed = vals[key].trim();
+          return {
+            key,
+            label,
+            value: show(key, v),
+            mono: key === 'batch',
+            match: typed ? same(key, typed, v) : null,
+            typedText: typed ? show(key, typed) : undefined,
+            ...extra?.(key),
+          };
+        }),
+    [vals],
+  );
 
   const navBox = (
     <Box
       role="navigation"
       aria-label="Capture navigation"
-      sx={{
-        display: 'flex',
-        alignItems: 'center',
-        bgcolor: '#fff',
-        border: `1px solid ${colors.border}`,
-        borderRadius: '8px',
-        height: 40,
-      }}
+      sx={{ display: 'flex', alignItems: 'center', bgcolor: '#fff', border: `1px solid ${colors.border}`, borderRadius: '8px', height: 40 }}
     >
       <Tooltip title="Previous (←)">
         <span>
-          <IconButton
-            size="small"
-            aria-label="Previous capture"
-            disabled={!nav?.prevId}
-            onClick={() => go(nav?.prevId)}
-          >
+          <IconButton size="small" aria-label="Previous capture" disabled={!nav?.prevId} onClick={() => go(nav?.prevId)}>
             <ChevronLeftIcon />
           </IconButton>
         </span>
@@ -524,112 +575,34 @@ function DocumentDetail({ id }: { id: string }) {
       />
       <Tooltip title="Next (→)">
         <span>
-          <IconButton
-            size="small"
-            aria-label="Next capture"
-            disabled={!nav?.nextId}
-            onClick={() => go(nav?.nextId)}
-          >
+          <IconButton size="small" aria-label="Next capture" disabled={!nav?.nextId} onClick={() => go(nav?.nextId)}>
             <ChevronRightIcon />
           </IconButton>
         </span>
       </Tooltip>
     </Box>
   );
-  const actions = (
-    <Box sx={{ display: 'flex', gap: 1 }}>
-      {editing ? (
-        <>
-          <Button variant="outlined" color="secondary" onClick={cancel} disabled={mutation.isPending}>
-            Cancel
-          </Button>
-          <Tooltip title={`Submit (${MOD}+S)`}>
-            <span>
-              <Button
-                variant={nav?.nextId ? 'outlined' : 'contained'}
-                onClick={() => submit(false)}
-                disabled={mutation.isPending || !dirty || remote?.kind === 'deleted'}
-                startIcon={mutation.isPending && !afterSave.current ? <CircularProgress size={16} color="inherit" /> : <CheckIcon />}
-                sx={{ '& .MuiButton-startIcon': { display: { xs: 'none', sm: 'inherit' } } }}
-              >
-                Submit
-              </Button>
-            </span>
-          </Tooltip>
-          {nav?.nextId && (
-            <Tooltip title={dirty ? `Submit, then open next capture (${MOD}+Enter)` : `No changes — open next capture (${MOD}+Enter)`}>
-              <span>
-                <Button
-                  variant="contained"
-                  onClick={() => submit(true)}
-                  disabled={mutation.isPending || remote?.kind === 'deleted'}
-                  endIcon={
-                    mutation.isPending && afterSave.current ? <CircularProgress size={16} color="inherit" /> : <ArrowForwardIcon />
-                  }
-                  sx={{ whiteSpace: 'nowrap' }}
-                >
-                  {dirty ? 'Submit & next' : 'Next'}
-                </Button>
-              </span>
-            </Tooltip>
-          )}
-        </>
-      ) : canEdit ? (
-        <Tooltip title="Edit (E)">
-          <span>
-            <Button
-              variant="contained"
-              startIcon={<EditIcon />}
-              onClick={() => setEditing(true)}
-              disabled={!doc || remote?.kind === 'deleted'}
-            >
-              Edit
-            </Button>
-          </span>
-        </Tooltip>
-      ) : null}
-    </Box>
-  );
-  /** Edit form (one instance at a time: side panel, or full-screen bar). */
-  const form = (compact: boolean) =>
-    doc && (
-      <MetadataForm
-        key={`${doc.version}|${JSON.stringify(doc.metadata)}`}
-        formId={FORM_ID}
-        initial={doc.metadata}
-        disabled={mutation.isPending}
-        onSubmit={(m) => mutation.mutate(m)}
-        onDirtyChange={onDirtyChange}
-        compact={compact}
-        draft={draft}
-        onDraftChange={onDraftChange}
-      />
-    );
-  /** Full-screen bar under the image: values / edit form + prev/next + edit/submit buttons. */
+
+  /** Full-screen photo bar: current values + prev/next. */
   const fullBar = doc && (
     <Box sx={{ px: { xs: 1.5, sm: 2 }, py: 1.5, display: 'flex', flexDirection: 'column', gap: 1.25 }}>
       <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap', justifyContent: 'space-between' }}>
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, minWidth: 0 }}>
           <Typography variant="h5" component="h2" noWrap>
-            {editing ? 'Edit metadata' : 'Metadata'}
+            Metadata
           </Typography>
           <StatusChip status={doc.status} />
         </Box>
-        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
-          {navBox}
-          {actions}
-        </Box>
+        {navBox}
       </Box>
-      {editing ? (
-        form(true)
-      ) : doc.noResult ? (
-        <Alert severity="info">No result saved for this scan yet, so there are no values to show or edit.</Alert>
+      {doc.noResult ? (
+        <Alert severity="info">No result saved for this scan yet, so there are no values to show.</Alert>
       ) : (
         <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr 1fr', md: 'repeat(4, minmax(0, 1fr))' }, gap: 1 }}>
-          <Field label="Manufacturing date" value={formatDate(doc.metadata.mfgDate)} />
-          <Field label="Expiry date" value={formatDate(doc.metadata.expiryDate)} />
-          <Field label="Batch number" value={doc.metadata.batchNumber || '—'} mono />
           <Field label="MRP" value={formatMRP(doc.metadata.mrp)} />
+          <Field label="Batch number" value={doc.metadata.batchNumber || '—'} mono />
+          <Field label="Expiry date" value={formatDate(doc.metadata.expiryDate)} />
+          <Field label="Manufacturing date" value={formatDate(doc.metadata.mfgDate)} />
         </Box>
       )}
     </Box>
@@ -655,88 +628,37 @@ function DocumentDetail({ id }: { id: string }) {
     );
   }
 
+  const grn = doc?.grnData;
+  const grnEdited = !!grn && (grn.batchChanged || grn.mfdChanged || grn.expChanged || grn.mrpChanged);
+  const grnVal = (k: Key) => (grn ? { mrp: grn.mrp, batch: grn.batch, exp: grn.exp, mfd: grn.mfd }[k] : null);
+  const grnChanged = (k: Key) => !!grn && { mrp: grn.mrpChanged, batch: grn.batchChanged, exp: grn.expChanged, mfd: grn.mfdChanged }[k];
+  const tagSx = { px: 1, py: 0.2, borderRadius: '20px', fontSize: 12, fontWeight: 700 } as const;
+
   return (
     <Box className="nq-fade-up">
       <PageBreadcrumbs items={crumbs} />
       <ShortcutsDialog open={help} onClose={() => setHelp(false)} />
-      {remote?.kind === 'changed' && (
-        <Alert
-          severity="warning"
-          sx={{ mb: 2 }}
-          action={
-            <Box sx={{ display: 'flex', gap: 0.5 }}>
-              <Button color="inherit" size="small" onClick={loadLatest}>
-                Load latest
-              </Button>
-              <Button color="inherit" size="small" onClick={() => setRemote(null)}>
-                Keep mine
-              </Button>
-            </Box>
-          }
-        >
-          This capture was changed elsewhere while you were editing. Load the latest values (your edits are discarded) or keep
-          editing.
-        </Alert>
-      )}
-      {remote?.kind === 'deleted' && (
-        <Alert
-          severity="error"
-          sx={{ mb: 2 }}
-          action={
-            <Button color="inherit" size="small" onClick={() => navigate(backTo)}>
-              Back to list
-            </Button>
-          }
-        >
-          This capture was deleted. It can't be edited any more.
-        </Alert>
-      )}
+
       {/* Header */}
-      <Box
-        sx={{
-          display: 'flex',
-          alignItems: 'flex-start',
-          flexWrap: { xs: 'wrap', sm: 'nowrap' },
-          gap: { xs: 1, sm: 1.5 },
-          mb: { xs: 2, sm: 3 },
-        }}
-      >
+      <Box sx={{ display: 'flex', alignItems: 'flex-start', flexWrap: { xs: 'wrap', sm: 'nowrap' }, gap: { xs: 1, sm: 1.5 }, mb: 2 }}>
         <Tooltip title="Back">
-          <IconButton
-            onClick={back}
-            aria-label="Back to list"
-            sx={{
-              mt: { xs: 0, sm: 0.25 },
-              bgcolor: '#fff',
-              border: `1px solid ${colors.border}`,
-            }}
-          >
+          <IconButton onClick={back} aria-label="Back to list" sx={{ mt: { xs: 0, sm: 0.25 }, bgcolor: '#fff', border: `1px solid ${colors.border}` }}>
             <ArrowBackIcon />
           </IconButton>
         </Tooltip>
         <Box sx={{ flex: 1, minWidth: 0 }}>
           {doc ? (
             <>
-              <Box
-                sx={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 1,
-                  flexWrap: 'wrap',
-                }}
-              >
-                <Typography
-                  variant="h3"
-                  component="h1"
-                  sx={{
-                    fontSize: { xs: '1.2rem', sm: '1.5rem' },
-                    lineHeight: 1.25,
-                  }}
-                >
+              <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+                <Typography variant="h3" component="h1" sx={{ fontSize: { xs: '1.2rem', sm: '1.5rem' }, lineHeight: 1.25 }}>
                   {doc.productName}
                 </Typography>
                 <StatusChip status={doc.status} size="medium" />
               </Box>
+              <Typography sx={{ fontSize: 13, color: colors.muted, mt: 0.25 }}>
+                Captured {formatDateTime(doc.createdAt)}
+                {doc.assignedTo ? ` · assigned to ${doc.assignedTo}` : ''}
+              </Typography>
             </>
           ) : (
             <>
@@ -745,8 +667,6 @@ function DocumentDetail({ id }: { id: string }) {
             </>
           )}
         </Box>
-
-        {/* Top-right actions */}
         <Box
           sx={{
             display: 'flex',
@@ -767,7 +687,6 @@ function DocumentDetail({ id }: { id: string }) {
             </IconButton>
           </Tooltip>
           {navBox}
-          {actions}
         </Box>
       </Box>
 
@@ -775,125 +694,277 @@ function DocumentDetail({ id }: { id: string }) {
       <Box
         sx={{
           display: 'grid',
-          gridTemplateColumns: {
-            xs: 'minmax(0,1fr)',
-            md: 'minmax(0,1.25fr) minmax(0,1fr)',
-          },
+          gridTemplateColumns: { xs: 'minmax(0,1fr)', md: 'minmax(0,1.6fr) minmax(0,1fr)' },
           gap: { xs: 2, sm: 3 },
           alignItems: 'start',
         }}
       >
-        <Box sx={{ position: { md: 'sticky' }, top: { md: 92 } }}>
-          {doc ? (
+        {/* LEFT: media + your reading */}
+        <Paper sx={{ p: { xs: 1.5, sm: 2 }, minWidth: 0, position: { md: 'sticky' }, top: { md: 92 } }}>
+          <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1, mb: 1.5, flexWrap: 'wrap', minHeight: 32 }}>
+            <Typography variant="h5" component="h2">
+              {media === 'video' ? 'Camera stream' : 'Captured photos'}
+            </Typography>
+            {hasVideo && (
+              <ToggleButtonGroup
+                size="small"
+                exclusive
+                value={media}
+                onChange={(_, v) => v && setMode(v)}
+                aria-label="Show video or photos"
+                sx={{
+                  '& .MuiToggleButton-root': { px: 1.25, py: 0.5 },
+                  '& .Mui-selected': { bgcolor: `${colors.brandSoft} !important`, color: `${colors.brandDark} !important` },
+                }}
+              >
+                {/* Plain title tooltips: MUI Tooltip inside a ToggleButtonGroup breaks selection. */}
+                <ToggleButton value="video" aria-label="Video" title="Video (V)">
+                  <VideocamIcon fontSize="small" />
+                </ToggleButton>
+                <ToggleButton value="images" aria-label="Photos" title="Photos (V)">
+                  <PhotoIcon fontSize="small" />
+                </ToggleButton>
+              </ToggleButtonGroup>
+            )}
+          </Box>
+
+          {!doc ? (
+            <Skeleton variant="rounded" sx={{ width: '100%', height: STAGE_H }} />
+          ) : media === 'video' && frames ? (
+            <StreamPlayer ref={player} frames={frames} alt={doc.productName} height={STAGE_H} />
+          ) : (
             <ImageViewer
               key={doc.id}
               src={doc.imageUrl}
               alt={doc.productName}
               images={doc.images}
               full={full}
-              onFullChange={toggleFull}
+              onFullChange={setFull}
               fullFooter={fullBar}
+              frameHeight={STAGE_H}
             />
-          ) : (
-            <Skeleton variant="rounded" sx={{ width: '100%', aspectRatio: '4 / 3', height: 'auto' }} />
           )}
-        </Box>
 
+          {/* Your reading */}
+          {doc?.noResult ? (
+            <Alert severity="info" sx={{ mt: 2 }}>
+              No result saved for this scan yet, so there are no values to compare or edit.
+            </Alert>
+          ) : doc && canEdit ? (
+            <Box
+              component="form"
+              onSubmit={(e: FormEvent) => {
+                e.preventDefault();
+                submit(false);
+              }}
+              noValidate
+              sx={{ mt: 2 }}
+            >
+              <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1, mb: 1.5, flexWrap: 'wrap' }}>
+                <Box sx={{ display: 'flex', alignItems: 'baseline', gap: 1.25, flexWrap: 'wrap' }}>
+                  <Typography variant="h5" component="h2">
+                    Your reading
+                  </Typography>
+                  <Typography
+                    sx={{ fontSize: 13, color: sent ? colors.brandDark : colors.muted, fontWeight: sent ? 600 : 400, fontVariantNumeric: 'tabular-nums' }}
+                  >
+                    {sent ? 'Submitted' : `${filled} of 4 filled · empty box keeps current value`}
+                  </Typography>
+                </Box>
+                <Box sx={{ display: 'flex', gap: 1 }}>
+                  <Button
+                    size="small"
+                    variant="outlined"
+                    color="secondary"
+                    onClick={() => (setVals(EMPTY), setErrs({}), setSent(false))}
+                    disabled={!filled || mutation.isPending}
+                  >
+                    Clear
+                  </Button>
+                  <Tooltip title={`Submit (${MOD}+S)`}>
+                    <span>
+                      <Button
+                        size="small"
+                        type="submit"
+                        variant={nav?.nextId ? 'outlined' : 'contained'}
+                        disabled={mutation.isPending || !filled}
+                        startIcon={mutation.isPending && !afterSave.current ? <CircularProgress size={14} color="inherit" /> : <CheckIcon />}
+                      >
+                        Submit values
+                      </Button>
+                    </span>
+                  </Tooltip>
+                  {nav?.nextId && (
+                    <Tooltip title={filled ? `Submit, then next capture (${MOD}+Enter)` : `Next capture (${MOD}+Enter)`}>
+                      <span>
+                        <Button
+                          size="small"
+                          variant="contained"
+                          onClick={() => submit(true)}
+                          disabled={mutation.isPending}
+                          endIcon={mutation.isPending && afterSave.current ? <CircularProgress size={14} color="inherit" /> : <ArrowForwardIcon />}
+                          sx={{ whiteSpace: 'nowrap' }}
+                        >
+                          {filled && !sent ? 'Submit & next' : 'Next'}
+                        </Button>
+                      </span>
+                    </Tooltip>
+                  )}
+                </Box>
+              </Box>
+              <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr 1fr', lg: 'repeat(4, minmax(0,1fr))' }, gap: 1.5 }}>
+                <TextField
+                  inputRef={firstRef}
+                  label="MRP"
+                  value={vals.mrp}
+                  onChange={setVal('mrp')}
+                  error={!!errs.mrp}
+                  helperText={errs.mrp}
+                  disabled={mutation.isPending}
+                  slotProps={{
+                    input: { startAdornment: <InputAdornment position="start">₹</InputAdornment> },
+                    htmlInput: { inputMode: 'decimal', autoComplete: 'off' },
+                  }}
+                />
+                <TextField
+                  label="Batch number"
+                  value={vals.batch}
+                  onChange={setVal('batch')}
+                  error={!!errs.batch}
+                  helperText={errs.batch}
+                  disabled={mutation.isPending}
+                  slotProps={{ htmlInput: { style: { fontFamily: 'ui-monospace, monospace' }, autoComplete: 'off', spellCheck: false } }}
+                />
+                <TextField
+                  label="Expiry date"
+                  type="date"
+                  value={vals.exp}
+                  onChange={setVal('exp')}
+                  error={!!errs.exp}
+                  helperText={errs.exp}
+                  disabled={mutation.isPending}
+                  slotProps={{ inputLabel: { shrink: true } }}
+                />
+                <TextField
+                  label="Manufacturing date"
+                  type="date"
+                  value={vals.mfd}
+                  onChange={setVal('mfd')}
+                  error={!!errs.mfd}
+                  helperText={errs.mfd}
+                  disabled={mutation.isPending}
+                  slotProps={{ inputLabel: { shrink: true } }}
+                />
+              </Box>
+            </Box>
+          ) : null}
+        </Paper>
+
+        {/* RIGHT: hidden references + history — sticks under the header with its own scroll (wide screens).
+            Wheel at its end moves the page (no trap), so the bottom is always reachable. */}
         <Box
           sx={{
             display: 'flex',
             flexDirection: 'column',
             gap: { xs: 2, sm: 3 },
             minWidth: 0,
+            position: { md: 'sticky' },
+            top: { md: 92 },
+            maxHeight: { md: 'calc(100dvh - 108px)' },
+            overflowY: { md: 'auto' },
+            pr: { md: 0.75 },
+            pb: { md: 0.5 },
+            scrollbarWidth: 'thin',
+            // Panels keep full height; the column scrolls instead of squeezing them.
+            '& > *': { flexShrink: 0 },
           }}
         >
-          <Paper
-            sx={{
-              p: { xs: 2, sm: 3 },
-              outline: editing ? `2px solid ${colors.primary}` : 'none',
-              transition: 'outline .2s',
-            }}
-          >
-            {/* Title left, Approve top right. Edited by / time under the values. */}
-            <Box
-              sx={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 1,
-                mb: 2,
-                flexWrap: 'wrap',
-              }}
-            >
-              <Typography variant="h5" component="h2">
-                {editing ? 'Edit metadata' : 'Metadata'}
-              </Typography>
-              {doc && doc.images && !doc.noResult && !editing && (
-                <ApproveControl
-                  approved={!!doc.metadataStatus}
-                  approval={doc.approval}
-                  canApprove={canApprove}
-                  pending={approveMut.isPending && approveMut.variables === 'metadata'}
-                  onApprove={() => approveMut.mutate('metadata')}
-                  label="metadata"
+          {!doc || isLoading ? (
+            <>
+              <Skeleton variant="rounded" height={84} />
+              <Skeleton variant="rounded" height={84} />
+            </>
+          ) : (
+            <>
+              <RevealPanel
+                id="meta"
+                title="Metadata"
+                hint="Current values: model read, plus any SDK / dashboard edits."
+                open={open.meta}
+                onToggle={() => setOpen((o) => ({ ...o, meta: !o.meta }))}
+                action={
+                  doc.images && !doc.noResult ? (
+                    <ApproveControl
+                      approved={!!doc.metadataStatus}
+                      approval={doc.approval}
+                      canApprove={canApprove}
+                      pending={approveMut.isPending && approveMut.variables === 'metadata'}
+                      onApprove={() => approveMut.mutate('metadata')}
+                      label="metadata"
+                    />
+                  ) : undefined
+                }
+                rows={
+                  doc.noResult
+                    ? []
+                    : rowsOf(
+                        (k) => metaVal(doc.metadata, k),
+                        (k) => {
+                          const model = doc.modelData ? metaVal(doc.modelData, k) : undefined;
+                          return doc.modelData && !same(k, model, metaVal(doc.metadata, k)) ? { note: `Model read: ${show(k, model) || '—'}` } : {};
+                        },
+                      )
+                }
+                footer={
+                  <Typography sx={{ fontSize: 12, color: colors.muted, mt: 0.5 }}>
+                    {doc.version > 1 ? `Edited by ${doc.updatedBy} · ` : 'Captured · '}
+                    {formatDateTime(doc.updatedAt)}
+                  </Typography>
+                }
+              />
+
+              {grn ? (
+                <RevealPanel
+                  id="grn"
+                  title="GRN Data"
+                  hint="Values from the client's goods receipt. Approve → they replace the metadata (empty GRN fields keep it)."
+                  tag={
+                    grnEdited ? (
+                      <Box component="span" sx={{ ...tagSx, bgcolor: AMBER.bg, color: AMBER.value, border: `1px solid ${AMBER.border}` }}>
+                        Edited
+                      </Box>
+                    ) : (
+                      <Box component="span" sx={{ ...tagSx, bgcolor: '#ecfdf5', color: '#007849', border: '1px solid #a7f3d0' }}>
+                        No changes
+                      </Box>
+                    )
+                  }
+                  open={open.grn}
+                  onToggle={() => setOpen((o) => ({ ...o, grn: !o.grn }))}
+                  action={
+                    <ApproveControl
+                      approved={!!doc.grnStatus}
+                      approval={doc.approval}
+                      canApprove={canApprove && !!doc.images}
+                      pending={approveMut.isPending && approveMut.variables === 'grn'}
+                      onApprove={() => approveMut.mutate('grn')}
+                      label="GRN values"
+                    />
+                  }
+                  rows={rowsOf(grnVal, (k) => ({ changed: grnChanged(k) }))}
                 />
-              )}
-            </Box>
-
-            {isLoading || !doc ? (
-              <Box
-                sx={{
-                  display: 'grid',
-                  gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr' },
-                  gap: 1.5,
-                }}
-              >
-                {Array.from({ length: 4 }).map((_, i) => (
-                  <Skeleton key={i} variant="rounded" height={68} />
-                ))}
-              </Box>
-            ) : editing ? (
-              full ? (
-                <Typography sx={{ fontSize: 13, color: colors.muted }}>Editing in full screen.</Typography>
               ) : (
-                form(false)
-              )
-            ) : doc.noResult ? (
-              <Alert severity="info">No result saved for this scan yet, so there are no values to show or edit.</Alert>
-            ) : (
-              <Box
-                sx={{
-                  display: 'grid',
-                  gridTemplateColumns: '1fr 1fr',
-                  gap: { xs: 1, sm: 1.5 },
-                }}
-              >
-                <Field label="Manufacturing date" value={formatDate(doc.metadata.mfgDate)} />
-                <Field label="Expiry date" value={formatDate(doc.metadata.expiryDate)} />
-                <Field label="Batch number" value={doc.metadata.batchNumber} mono />
-                <Field label="MRP" value={formatMRP(doc.metadata.mrp)} />
-              </Box>
-            )}
-            {doc && !editing && (
-              <Typography sx={{ fontSize: 12, color: colors.muted, mt: 1.5 }}>
-                {doc.version > 1 ? `Edited by ${doc.updatedBy} · ` : 'Captured · '}
-                {formatDateTime(doc.updatedAt)}
-              </Typography>
-            )}
-          </Paper>
+                <Paper sx={{ px: 2.5, py: 2 }}>
+                  <Typography variant="h5" component="h2">
+                    GRN Data
+                  </Typography>
+                  <Typography sx={{ fontSize: 13, color: colors.muted, mt: 0.25 }}>No GRN uploaded for this capture yet.</Typography>
+                </Paper>
+              )}
 
-          {doc?.grnData && (
-            <GrnPanel
-              grn={doc.grnData}
-              approved={!!doc.grnStatus}
-              approval={doc.approval}
-              canApprove={canApprove && !!doc.images}
-              pending={approveMut.isPending && approveMut.variables === 'grn'}
-              onApprove={() => approveMut.mutate('grn')}
-            />
+              <HistoryPanel doc={doc} />
+            </>
           )}
-
-          {doc && <HistoryPanel doc={doc} />}
         </Box>
       </Box>
     </Box>

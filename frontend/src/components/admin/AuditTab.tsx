@@ -14,7 +14,7 @@ import {
   TableRow,
   Typography,
 } from '@mui/material';
-import { adminApi } from '../../api/admin';
+import { adminApi, type AuditKind } from '../../api/admin';
 import { colors } from '../../theme';
 import type { AuditEntry } from '../../types';
 import { formatDateTime } from '../../utils/format';
@@ -27,6 +27,7 @@ const ACTION: Record<AuditEntry['action'], string> = {
   'user.update': 'Edited user',
   'user.delete': 'Deleted user',
   'user.password': 'Set temporary password',
+  'user.unlock': 'Unlocked sign-in',
   'role.create': 'Created role',
   'role.update': 'Changed permissions',
   'role.delete': 'Deleted role',
@@ -34,7 +35,24 @@ const ACTION: Record<AuditEntry['action'], string> = {
   'split.remove': 'Removed from split team',
   'split.move': 'Moved captures',
   'split.divide': 'Divided past days',
+  'login.success': 'Signed in',
+  'login.failed': 'Failed sign-in',
+  'login.locked': 'Locked out',
+  'login.blocked': 'Sign-in blocked (locked)',
+  'login.disabled': 'Sign-in refused (inactive)',
+  'password.change': 'Changed own password',
+  'password.failed': 'Failed password change',
 };
+
+/** Sign-in events (red = failure) vs admin changes. */
+const isAuth = (a: string) => a.startsWith('login.') || a.startsWith('password.');
+const isAuthFailure = (a: string) => isAuth(a) && a !== 'login.success' && a !== 'password.change';
+
+const KINDS: { value: AuditKind; label: string }[] = [
+  { value: 'all', label: 'All' },
+  { value: 'changes', label: 'Admin changes' },
+  { value: 'logins', label: 'Sign-ins' },
+];
 
 const FIELD: Record<string, string> = {
   name: 'Name',
@@ -51,11 +69,16 @@ const FIELD: Record<string, string> = {
   owner: 'Assigned to',
   days: 'Days',
   captures: 'Captures',
+  reason: 'Reason',
+  lockedUntil: 'Locked until',
+  ip: 'IP',
+  device: 'Device',
 };
 
 const show = (field: string, v: unknown): string => {
   if (v == null || v === '') return field === 'role' ? 'No role' : '—';
   if (field === 'active') return v ? 'Active' : 'Inactive';
+  if (field === 'lockedUntil') return formatDateTime(String(v));
   if (Array.isArray(v)) return v.length ? v.join(', ') : 'None';
   return String(v);
 };
@@ -81,7 +104,7 @@ function Change({ field, from, to }: { field: string; from: unknown; to: unknown
   }
   if (field === 'users') return <Typography sx={{ fontSize: 13 }}>{FIELD.users}: {String(from)}</Typography>;
   return (
-    <Typography sx={{ fontSize: 13, lineHeight: 1.5 }}>
+    <Typography sx={{ fontSize: 13, lineHeight: 1.5, wordBreak: field === 'device' ? 'break-word' : undefined }}>
       <Box component="span" sx={{ color: colors.muted }}>{FIELD[field] ?? field}: </Box>
       {from !== null && (
         <>
@@ -94,12 +117,13 @@ function Change({ field, from, to }: { field: string; from: unknown; to: unknown
   );
 }
 
-/** Who changed what in users / roles, newest first. */
+/** Who changed what in users / roles, plus sign-in events, newest first. */
 export default function AuditTab() {
   const [page, setPage] = useState(1);
+  const [kind, setKind] = useState<AuditKind>('all');
   const { data, isLoading, isError, error, refetch } = useQuery({
-    queryKey: [...ADMIN_KEYS.audit, page],
-    queryFn: () => adminApi.audit(page, ADMIN_PAGE_SIZE),
+    queryKey: [...ADMIN_KEYS.audit, kind, page],
+    queryFn: () => adminApi.audit(page, ADMIN_PAGE_SIZE, kind),
     placeholderData: keepPreviousData,
   });
 
@@ -121,6 +145,21 @@ export default function AuditTab() {
 
   return (
     <>
+      <Box sx={{ display: 'flex', gap: 1, px: 2, py: 1.5, flexWrap: 'wrap' }}>
+        {KINDS.map((k) => (
+          <Chip
+            key={k.value}
+            label={k.label}
+            size="small"
+            color={kind === k.value ? 'primary' : 'default'}
+            variant={kind === k.value ? 'filled' : 'outlined'}
+            onClick={() => {
+              setKind(k.value);
+              setPage(1);
+            }}
+          />
+        ))}
+      </Box>
       <TableContainer sx={{ overflowX: 'auto' }}>
         <Table size="small" sx={{ minWidth: 760 }}>
           <TableHead>
@@ -144,7 +183,11 @@ export default function AuditTab() {
             ) : !data?.items.length ? (
               <TableRow>
                 <TableCell colSpan={5} sx={{ py: 6, textAlign: 'center', color: colors.muted }}>
-                  No changes yet. User and role edits will show here.
+                  {kind === 'logins'
+                    ? 'No sign-in events yet.'
+                    : kind === 'changes'
+                      ? 'No changes yet. User and role edits will show here.'
+                      : 'Nothing yet. User and role edits and sign-ins will show here.'}
                 </TableCell>
               </TableRow>
             ) : (
@@ -152,11 +195,19 @@ export default function AuditTab() {
                 <TableRow key={e.id} sx={{ verticalAlign: 'top' }}>
                   <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatDateTime(e.at ?? undefined)}</TableCell>
                   <TableCell sx={{ fontWeight: 600, color: colors.textDark }}>{e.by?.name || '—'}</TableCell>
-                  <TableCell sx={{ whiteSpace: 'nowrap' }}>{ACTION[e.action] ?? e.action}</TableCell>
+                  <TableCell sx={{ whiteSpace: 'nowrap', color: isAuthFailure(e.action) ? '#a20e00' : undefined }}>
+                    {ACTION[e.action] ?? e.action}
+                  </TableCell>
                   <TableCell>
                     <Typography sx={{ fontWeight: 600, fontSize: 13.5 }}>{e.target?.name || '—'}</Typography>
                     <Typography sx={{ fontSize: 12, color: colors.muted }}>
-                      {e.target?.type === 'role' ? 'Role' : e.target?.type === 'split' ? 'Work split' : `User ${e.target?.id ?? ''}`}
+                      {e.target?.type === 'role'
+                        ? 'Role'
+                        : e.target?.type === 'split'
+                          ? 'Work split'
+                          : isAuth(e.action) && !e.target?.id
+                            ? 'Unknown email'
+                            : `User ${e.target?.id ?? ''}`}
                     </Typography>
                   </TableCell>
                   <TableCell>

@@ -1,6 +1,5 @@
-import { useRef, useState } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
-import dayjs from 'dayjs';
+import { useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import {
   Badge,
   Box,
@@ -20,7 +19,7 @@ import TuneIcon from '@mui/icons-material/Tune';
 import { api } from '../api';
 import { useAccess } from '../auth/useAccess';
 import type { ListState } from '../hooks/useListState';
-import type { DayScope, StatusFilter } from '../types';
+import type { StatusFilter } from '../types';
 import { FILTERS } from '../utils/status';
 import { colors } from '../theme';
 import { NO_CLIENT, clientLabel } from '../utils/clients';
@@ -42,31 +41,14 @@ interface Props {
 
 type ScopePatch = { client?: string | null };
 
-/** Scope state + "jump to latest day" on change. Shared by inline + popover layouts. */
+/** Scope state. Shared by inline + popover layouts. */
 function useScope(state: ListState) {
   const { filter, update } = state;
-  const qc = useQueryClient();
-  const reqId = useRef(0);
   const { data } = useQuery({ queryKey: ['filter-options'], queryFn: api.getFilterOptions, staleTime: 5 * 60_000 });
 
-  /** Apply change now, then move date to latest day with captures in new scope (keeps date if none). */
-  const setScope = async (patch: ScopePatch) => {
-    const id = ++reqId.current;
-    const next = { client: filter.client ?? null, ...patch };
-    update({ ...next, page: 1 });
-    const today = dayjs().format('YYYY-MM-DD');
-    const scope: DayScope = { client: next.client || undefined };
-    try {
-      const info = await qc.fetchQuery({
-        queryKey: ['latest-day', scope],
-        queryFn: () => api.getDays(today, today, scope),
-        staleTime: 60_000,
-      });
-      if (id !== reqId.current || !info.latest) return; // newer change won / no data
-      update({ ...next, from: info.latest, to: null, all: null, page: 1 });
-    } catch {
-      /* keep current date */
-    }
+  /** Apply client change; picked date range stays. */
+  const setScope = (patch: ScopePatch) => {
+    update({ client: filter.client ?? null, ...patch, page: 1 });
   };
 
   const activeCount = filter.client ? 1 : 0;
@@ -86,7 +68,7 @@ function ScopeFields({ scope, stack }: { scope: ReturnType<typeof useScope>; sta
       size="small"
       label="Client"
       value={filter.client ?? ALL}
-      onChange={(e) => void setScope({ client: e.target.value })}
+      onChange={(e) => setScope({ client: e.target.value })}
       sx={w(130)}
       slotProps={selectSlots}
     >
@@ -129,7 +111,7 @@ function ScopeButton({ scope }: { scope: ReturnType<typeof useScope> }) {
         <Box sx={{ display: 'flex', alignItems: 'center', mb: 1.5 }}>
           <Typography sx={{ fontWeight: 700, flex: 1 }}>Filters</Typography>
           {activeCount > 0 && (
-            <Button size="small" onClick={() => void setScope({ client: null })}>
+            <Button size="small" onClick={() => setScope({ client: null })}>
               Clear
             </Button>
           )}

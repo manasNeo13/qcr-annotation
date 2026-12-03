@@ -1,4 +1,5 @@
 /** In-memory repo (DATA_SOURCE=memory). Dev only — resets on restart. No store scoping. */
+import { env } from '../config/env.js';
 import { labelImage, seedDocuments, seedUsers } from '../dev/seed.js';
 import { computeEditStats, editedPage } from '../lib/editStats.js';
 import { computeAccuracy } from '../lib/accuracy.js';
@@ -68,7 +69,30 @@ export const memoryRepo = {
   users: {
     async findForLogin(email) {
       const u = users.find((x) => x.email.toLowerCase() === email.toLowerCase());
-      return u ? { ...u, role: 'NHQ', active: true, mustChangePassword: false } : null;
+      return u
+        ? { ...u, role: 'NHQ', active: true, mustChangePassword: false, failedLoginCount: u.failedLoginCount ?? 0, lockedUntil: u.lockedUntil ?? null }
+        : null;
+    },
+    async recordFailedLogin(userId) {
+      const u = users.find((x) => x.id === userId);
+      if (!u) return { lockedUntil: null };
+      const now = Date.now();
+      const inWindow = u.lastFailedLoginAt && now - u.lastFailedLoginAt < env.LOGIN_WINDOW_MS;
+      u.failedLoginCount = inWindow ? (u.failedLoginCount ?? 0) + 1 : 1;
+      u.lastFailedLoginAt = now;
+      if (u.failedLoginCount >= env.LOGIN_MAX_ATTEMPTS) {
+        const steps = env.LOGIN_LOCK_STEPS_MS;
+        u.lockedUntil = new Date(now + steps[Math.min(u.failedLoginCount - env.LOGIN_MAX_ATTEMPTS, steps.length - 1)]);
+      }
+      return { lockedUntil: u.lockedUntil && u.lockedUntil > now ? u.lockedUntil : null, count: u.failedLoginCount };
+    },
+    async logAuthEvent() {}, // demo mode: no audit log
+    async clearFailedLogins(userId) {
+      const u = users.find((x) => x.id === userId);
+      if (!u) return;
+      delete u.failedLoginCount;
+      delete u.lastFailedLoginAt;
+      delete u.lockedUntil;
     },
     async passwordHashOf(userId) {
       return users.find((x) => x.id === userId)?.passwordHash ?? null;
@@ -145,8 +169,8 @@ export const memoryRepo = {
     },
 
     /** Accuracy page: demo data has no approvals → empty report. */
-    async accuracy() {
-      return computeAccuracy([], { total: 0 });
+    async accuracy({ view } = {}) {
+      return { ...computeAccuracy([], { total: 0 }), view: view === 'all' ? 'all' : 'edited', autoSkipped: 0, autoIncluded: 0 };
     },
 
     /** Stats drill-down list (see lib/editStats editedPage). */
@@ -156,6 +180,22 @@ export const memoryRepo = {
 
     async editedIds(f) {
       return editedPage(capturedIn(f).map(toDto), { ...f, pageSize: Infinity }).items.map((d) => d.id);
+    },
+
+    /** Plotted images demo: no GRN / store codes here → everything in the no-store folder. */
+    async plotRows({ from, to, grnUpdated, grnEdited }) {
+      if (grnUpdated || grnEdited) return [];
+      return capturedIn({ from, to })
+        .map(toDto)
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+        .map((d) => {
+          const captured = d.history?.[0]?.metadata ?? d.metadata;
+          const changed = d.history?.length > 0;
+          return {
+            id: d.id, requestId: null, storeCode: null, capturedAt: d.createdAt, photo: d.imageRef || null,
+            grnEdited: false, captured, grn: null, sdk: null, dash: changed ? d.metadata : null, beforeDash: captured,
+          };
+        });
     },
 
     async get(id) {

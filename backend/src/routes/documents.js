@@ -13,19 +13,32 @@ import { requirePerm } from '../middleware/permissions.js';
 import { VIEW_PERMISSIONS } from '../lib/permissions.js';
 import { repo } from '../repos/index.js';
 import { onNewCaptures } from '../services/live.js';
-import { signBlobUrl } from '../services/sas.js';
+import { signBlobUrl, signedFrames } from '../services/sas.js';
 
 const router = Router();
 router.use(requireAuth);
 const canView = requirePerm(...VIEW_PERMISSIONS);
 
 /** Repo DTO → API DocumentItem (frontend/src/types). id = env_id in mongo mode. */
-const present = ({ imageRef, images, ...d }) => ({
+const present = ({ imageRef, images, streamRef: _stream, ...d }) => ({
   ...d,
   imageUrl: signBlobUrl(imageRef),
   // New scans: every best photo (signed) + the fields read from it.
   ...(images ? { images: images.map((i) => ({ url: signBlobUrl(i.url), fields: i.fields })) } : {}),
 });
+
+/** One capture (detail / after save / approve): + stream frames → video. Listing fails → photos only. */
+async function presentOne(doc) {
+  let frames = [];
+  if (doc.streamRef) {
+    try {
+      frames = await signedFrames(doc.streamRef);
+    } catch (e) {
+      console.warn('[stream] frames not listed', doc.id, e.message);
+    }
+  }
+  return { ...present(doc), ...(frames.length ? { stream: { frames } } : {}) };
+}
 
 router.get('/', requirePerm('view_documents'), async (req, res) => {
   const query = parse(listQuerySchema, req.query);
@@ -55,7 +68,8 @@ router.get('/stats', requirePerm('view_stats'), async (req, res, next) => {
 /** Accuracy: Model / GRN vs approved values (approved captures only, capture day IST). */
 router.get('/accuracy', requirePerm('view_accuracy'), async (req, res) => {
   const f = parse(statsQuerySchema, req.query);
-  res.json(await repo.documents.accuracy(f, req.user));
+  const view = req.query.view === 'all' ? 'all' : 'edited'; // all = every GRN-uploaded capture (auto approved included)
+  res.json(await repo.documents.accuracy({ ...f, view }, req.user));
 });
 
 /**
@@ -128,7 +142,7 @@ router.get('/at', canView, async (req, res) => {
 router.get('/:id', canView, async (req, res) => {
   const doc = await repo.documents.get(req.params.id, req.user);
   if (!doc) throw notFound('Document');
-  res.json(present(doc));
+  res.json(await presentOne(doc));
 });
 
 router.patch('/:id', requirePerm('edit_capture'), async (req, res) => {
@@ -136,7 +150,7 @@ router.patch('/:id', requirePerm('edit_capture'), async (req, res) => {
   const doc = await repo.documents.update(req.params.id, metadata, req.user);
   idsCache.clear();
   if (!doc) throw notFound('Document');
-  res.json(present(doc));
+  res.json(await presentOne(doc));
 });
 
 const APPROVE_SOURCES = ['metadata', 'grn'];
@@ -149,7 +163,7 @@ router.post('/:id/approve', requirePerm('edit_capture'), async (req, res) => {
   const doc = await repo.documents.approve(req.params.id, source, req.user);
   idsCache.clear();
   if (!doc) throw notFound('Document');
-  res.json(present(doc));
+  res.json(await presentOne(doc));
 });
 
 export default router;

@@ -121,6 +121,18 @@ function parseRow(row) {
 }
 
 /**
+ * Store code = first 4-character letters+digits word in the file name ("SP9K_OCR vs GRN.xlsx" → SP9K).
+ * Prefers a word with both a letter and a digit; null when none.
+ */
+export function storeCodeOf(fileName) {
+  const base = String(fileName || '').replace(/\.[^.]+$/, '');
+  const words = base.match(/[A-Za-z0-9]+/g) ?? [];
+  const four = words.filter((w) => w.length === 4);
+  const code = four.find((w) => /[A-Za-z]/.test(w) && /\d/.test(w));
+  return code ? code.toUpperCase() : null;
+}
+
+/**
  * POST /api/upload_client_revalidate_data
  * Body: multipart/form-data, field "file" = Excel workbook.
  * Reads the "OCR vs GRN" sheet → session_results.grn of each capture's latest scan.
@@ -149,9 +161,11 @@ router.post('/', requireAuth, requireGrnUpload, upload.single('file'), async (re
     return res.json({ message: 'No data rows found', inserted: 0, updated: 0, skipped: 0 });
   }
 
-  const { inserted, updated, autoApproved = 0, byDay = [] } = await repo.sessionResults.upsertGrnData(records);
+  const storeCode = storeCodeOf(req.file.originalname);
+  const { inserted, updated, autoApproved = 0, byDay = [] } = await repo.sessionResults.upsertGrnData(records, { storeCode });
   res.json({
     message: `Processed ${records.length} of ${totalRows} rows`,
+    storeCode,
     inserted,
     updated,
     autoApproved,

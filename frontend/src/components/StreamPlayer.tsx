@@ -1,0 +1,286 @@
+/**
+ * Stream pipeline "video": the capture's frames (few, ~8) flipped at 3.5–5 frames a second, looping.
+ * Plays once the first 4 frames load; the rest join while it plays (max 100 from the server). Space = play / pause.
+ */
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useState } from 'react';
+import {
+  Box,
+  CircularProgress,
+  Dialog,
+  IconButton,
+  Slider,
+  ToggleButton,
+  ToggleButtonGroup,
+  Tooltip,
+  Typography,
+} from '@mui/material';
+import PauseIcon from '@mui/icons-material/Pause';
+import PlayIcon from '@mui/icons-material/PlayArrow';
+import PrevIcon from '@mui/icons-material/SkipPrevious';
+import NextIcon from '@mui/icons-material/SkipNext';
+import FullIcon from '@mui/icons-material/Fullscreen';
+import CloseIcon from '@mui/icons-material/Close';
+import { colors } from '../theme';
+
+export const FPS_OPTIONS = [3.5, 4, 5] as const;
+export const DEFAULT_FPS = 4;
+const STAGE = '#0d1714';
+const FPS_KEY = 'stream.fps';
+
+const readFps = () => {
+  try {
+    const v = Number(localStorage.getItem(FPS_KEY));
+    return (FPS_OPTIONS as readonly number[]).includes(v) ? v : DEFAULT_FPS;
+  } catch {
+    return DEFAULT_FPS;
+  }
+};
+const reducedMotion = () => typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+export interface StreamPlayerHandle {
+  toggle: () => void;
+}
+
+type St = 'wait' | 'ok' | 'bad';
+/** Start playing once this many frames (from the start) have loaded; the rest join while it plays. */
+const START_AFTER = 4;
+
+const StreamPlayer = forwardRef<StreamPlayerHandle, { frames: string[]; alt: string; height: object }>(function StreamPlayer(
+  { frames, alt, height },
+  ref,
+) {
+  const [st, setSt] = useState<St[]>(() => frames.map(() => 'wait'));
+  const [idx, setIdx] = useState(0);
+  const [playing, setPlaying] = useState(() => !reducedMotion());
+  const [fps, setFpsState] = useState(readFps);
+  const [full, setFull] = useState(false);
+
+  // Frames finished in order from the start (loaded or failed) → only those play, so no jumps.
+  let head = 0;
+  while (head < st.length && st[head] !== 'wait') head++;
+  const done = st.filter((x) => x !== 'wait').length;
+  const good = st.slice(0, head).flatMap((x, i) => (x === 'ok' ? [i] : []));
+  const allDone = head >= frames.length;
+  const ready = allDone || head >= Math.min(START_AFTER, frames.length);
+  const goodKey = good.join(',');
+
+  // Load frames (browser fetches a few at a time, roughly in order).
+  useEffect(() => {
+    let live = true;
+    setSt(frames.map(() => 'wait'));
+    setIdx(0);
+    const mark = (i: number, v: St) => live && setSt((a) => (a[i] === v ? a : a.map((x, j) => (j === i ? v : x))));
+    frames.forEach((src, i) => {
+      const img = new Image();
+      img.onload = () => mark(i, 'ok');
+      img.onerror = () => mark(i, 'bad');
+      img.src = src;
+    });
+    return () => {
+      live = false;
+    };
+  }, [frames]);
+
+  // Step to the next playable frame.
+  const step = useCallback(
+    (d: number) =>
+      setIdx((cur) => {
+        const g = goodKey ? goodKey.split(',').map(Number) : [];
+        if (!g.length) return cur;
+        const at = Math.max(g.indexOf(cur), 0);
+        return g[(at + d + g.length) % g.length];
+      }),
+    [goodKey],
+  );
+
+  useEffect(() => {
+    if (!playing || !ready || good.length < 2) return;
+    const t = setTimeout(() => step(1), 1000 / fps);
+    return () => clearTimeout(t);
+  }, [playing, ready, good.length, fps, idx, step]);
+
+  const setFps = (v: number) => {
+    setFpsState(v);
+    try {
+      localStorage.setItem(FPS_KEY, String(v));
+    } catch {
+      /* private mode */
+    }
+  };
+  useImperativeHandle(ref, () => ({ toggle: () => setPlaying((p) => !p) }), []);
+
+  const pos = Math.max(good.indexOf(idx), 0);
+  const stage = (h: object, big = false) => (
+    <Box
+      sx={{
+        position: 'relative',
+        height: h,
+        borderRadius: big ? 0 : '10px',
+        overflow: 'hidden',
+        bgcolor: STAGE,
+        display: 'flex',
+        flexDirection: 'column',
+      }}
+    >
+      <Box sx={{ flex: 1, minHeight: 0, position: 'relative' }}>
+        {!ready ? (
+          <Box sx={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', color: 'rgba(255,255,255,.75)' }}>
+            <Box sx={{ textAlign: 'center' }}>
+              <CircularProgress size={28} sx={{ color: colors.primaryLight }} />
+              <Typography sx={{ mt: 1, fontSize: 13 }}>
+                Loading video · {done} / {frames.length}
+              </Typography>
+            </Box>
+          </Box>
+        ) : !good.length && allDone ? (
+          <Box sx={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center' }}>
+            <Typography sx={{ color: 'rgba(255,255,255,.7)', fontSize: 14 }}>Video not available — see Photos</Typography>
+          </Box>
+        ) : (
+          // All frames stacked; only the current one shows → no reload flicker.
+          frames.map((src, i) =>
+            st[i] !== 'ok' || i >= head ? null : (
+              <Box
+                key={src}
+                component="img"
+                src={src}
+                alt={i === idx ? `${alt} — frame ${pos + 1} of ${good.length}` : ''}
+                aria-hidden={i !== idx}
+                draggable={false}
+                sx={{
+                  position: 'absolute',
+                  inset: 0,
+                  width: '100%',
+                  height: '100%',
+                  objectFit: 'contain',
+                  visibility: i === idx ? 'visible' : 'hidden',
+                }}
+              />
+            ),
+          )
+        )}
+        {ready && good.length > 0 && (
+          <Box
+            sx={{
+              position: 'absolute',
+              top: 12,
+              left: 12,
+              px: 1,
+              py: 0.25,
+              borderRadius: '4px',
+              bgcolor: 'rgba(0,0,0,.55)',
+              color: '#fff',
+              fontSize: 12,
+              fontWeight: 600,
+              fontVariantNumeric: 'tabular-nums',
+            }}
+          >
+            Frame {pos + 1} / {allDone ? good.length : `${good.length}…`}
+          </Box>
+        )}
+        {!big && (
+          <Tooltip title="Full screen">
+            <IconButton
+              aria-label="Full screen video"
+              onClick={() => setFull(true)}
+              sx={{ position: 'absolute', top: 6, right: 6, color: '#fff', bgcolor: 'rgba(0,0,0,.35)', '&:hover': { bgcolor: 'rgba(0,0,0,.55)' } }}
+            >
+              <FullIcon />
+            </IconButton>
+          </Tooltip>
+        )}
+      </Box>
+
+      {/* controls */}
+      <Box
+        sx={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: { xs: 0.5, sm: 1 },
+          px: 1,
+          py: 0.5,
+          bgcolor: 'rgba(255,255,255,.06)',
+          color: '#fff',
+          '& .MuiIconButton-root': { color: '#fff' },
+          '& .Mui-disabled': { color: 'rgba(255,255,255,.3) !important' },
+        }}
+      >
+        <Tooltip title="Previous frame">
+          <span>
+            <IconButton size="small" aria-label="Previous frame" disabled={!ready || good.length < 2} onClick={() => (setPlaying(false), step(-1))}>
+              <PrevIcon fontSize="small" />
+            </IconButton>
+          </span>
+        </Tooltip>
+        <Tooltip title={playing ? 'Pause (Space)' : 'Play (Space)'}>
+          <span>
+            <IconButton aria-label={playing ? 'Pause video' : 'Play video'} disabled={!ready || good.length < 2} onClick={() => setPlaying((p) => !p)}>
+              {playing ? <PauseIcon /> : <PlayIcon />}
+            </IconButton>
+          </span>
+        </Tooltip>
+        <Tooltip title="Next frame">
+          <span>
+            <IconButton size="small" aria-label="Next frame" disabled={!ready || good.length < 2} onClick={() => (setPlaying(false), step(1))}>
+              <NextIcon fontSize="small" />
+            </IconButton>
+          </span>
+        </Tooltip>
+        <Slider
+          size="small"
+          aria-label="Frame"
+          min={0}
+          max={Math.max(good.length - 1, 0)}
+          step={1}
+          value={pos}
+          disabled={!ready || good.length < 2}
+          onChange={(_, v) => {
+            setPlaying(false);
+            setIdx(good[v as number] ?? 0);
+          }}
+          sx={{ mx: 1, flex: 1, color: colors.primaryLight }}
+        />
+        <ToggleButtonGroup
+          size="small"
+          exclusive
+          value={fps}
+          onChange={(_, v: number | null) => v && setFps(v)}
+          aria-label="Frames per second"
+          sx={{
+            '& .MuiToggleButton-root': { color: 'rgba(255,255,255,.75)', borderColor: 'rgba(255,255,255,.2)', px: 0.9, py: 0.2, fontSize: 12, fontWeight: 600, textTransform: 'none' },
+            '& .Mui-selected': { color: '#fff !important', bgcolor: 'rgba(255,255,255,.18) !important' },
+          }}
+        >
+          {FPS_OPTIONS.map((f) => (
+            <ToggleButton key={f} value={f} aria-label={`${f} frames per second`}>
+              {f}
+            </ToggleButton>
+          ))}
+        </ToggleButtonGroup>
+        <Typography sx={{ fontSize: 11.5, color: 'rgba(255,255,255,.6)', display: { xs: 'none', sm: 'block' } }}>fps</Typography>
+      </Box>
+    </Box>
+  );
+
+  return (
+    <>
+      {!full && stage(height)}
+      <Dialog fullScreen open={full} onClose={() => setFull(false)} slotProps={{ paper: { sx: { bgcolor: STAGE } } }}>
+        <Box sx={{ position: 'relative', height: '100dvh' }}>
+          {stage({ xs: '100dvh' }, true)}
+          <Tooltip title="Close (Esc)">
+            <IconButton
+              aria-label="Close full screen"
+              onClick={() => setFull(false)}
+              sx={{ position: 'absolute', top: 8, right: 8, color: '#fff', bgcolor: 'rgba(0,0,0,.45)', '&:hover': { bgcolor: 'rgba(0,0,0,.65)' } }}
+            >
+              <CloseIcon />
+            </IconButton>
+          </Tooltip>
+        </Box>
+      </Dialog>
+    </>
+  );
+});
+
+export default StreamPlayer;

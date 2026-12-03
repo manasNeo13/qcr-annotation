@@ -149,12 +149,34 @@ function TempPasswordSection({ user }: { user: AdminUser }) {
     },
     onError: (e: Error) => toast.error(e.message || 'Could not set password'),
   });
+  const unlock = useMutation({
+    mutationFn: () => adminApi.unlockUser(user.key),
+    onSuccess: (u) => {
+      qc.invalidateQueries({ queryKey: ['admin'] });
+      toast.success('Account unlocked');
+      setCurrent(u);
+    },
+    onError: (e: Error) => toast.error(e.message || 'Could not unlock'),
+  });
   return (
     <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.25 }}>
       <Box>
         <Typography sx={{ fontWeight: 600 }}>Password</Typography>
         <Typography sx={{ fontSize: 12.5, color: colors.muted }}>{status}</Typography>
       </Box>
+      {current.lockedUntil && (
+        <Alert
+          severity="error"
+          action={
+            <Button color="inherit" size="small" disabled={unlock.isPending} onClick={() => unlock.mutate()}>
+              {unlock.isPending ? <CircularProgress size={14} /> : 'Unlock'}
+            </Button>
+          }
+        >
+          Locked after too many wrong passwords — unlocks on its own at {formatDateTime(current.lockedUntil)}. Setting a temporary
+          password also unlocks.
+        </Alert>
+      )}
       {!user.email ? (
         <Typography sx={{ fontSize: 12.5, color: colors.muted }}>Add an email and save first — users sign in with email.</Typography>
       ) : (

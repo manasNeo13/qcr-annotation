@@ -24,11 +24,25 @@ export const UNAUTHORIZED_EVENT = 'qcr:unauthorized';
 export const PASSWORD_CHANGE_EVENT = 'qcr:password-change';
 const PASSWORD_CHANGE_CODE = 'PASSWORD_CHANGE_REQUIRED';
 
+/** Sign-in limits sent with a wrong password (401) or a locked account (429). */
+export interface LoginLimit {
+  attemptsLeft?: number;
+  maxAttempts?: number;
+  lockFor?: string;
+  /** Seconds until the lock ends. */
+  retryAfter?: number;
+  nextLock?: string;
+}
+
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  code?: string;
+  login?: LoginLimit;
+  constructor(message: string, status: number, extra: { code?: string; login?: LoginLimit } = {}) {
     super(message);
     this.status = status;
+    this.code = extra.code;
+    this.login = extra.login;
   }
 }
 
@@ -68,6 +82,32 @@ export async function uploadRequest<T>(path: string, body: FormData): Promise<T>
   return res.json() as Promise<T>;
 }
 
+/** GET a file (ZIP etc.) with the Bearer token → save it in the browser. */
+export async function downloadFile(path: string, fallbackName: string, signal?: AbortSignal): Promise<void> {
+  const token = getToken();
+  const headers = new Headers();
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+  const res = await fetch(`${API_URL}${path}`, { headers, signal });
+  if (res.status === 401) window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+  if (!res.ok) {
+    let message = `Download failed (${res.status})`;
+    try {
+      const b = await res.json();
+      message = b.message || b.error || message;
+    } catch { /* non-JSON error */ }
+    throw new ApiError(message, res.status);
+  }
+  const name = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') ?? '')?.[1] || fallbackName;
+  const url = URL.createObjectURL(await res.blob());
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
 export async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const token = getToken();
   const headers = new Headers(init.headers);
@@ -88,14 +128,16 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
   }
   if (!res.ok) {
     let message = `Request failed (${res.status})`;
+    let extra: { code?: string; login?: LoginLimit } = {};
     try {
       const body = await res.json();
       message = body.message || body.error || message;
+      extra = { code: typeof body.code === 'string' ? body.code : undefined, login: body.login };
       if (res.status === 403 && body.code === PASSWORD_CHANGE_CODE) window.dispatchEvent(new Event(PASSWORD_CHANGE_EVENT));
     } catch {
       /* non-JSON error */
     }
-    throw new ApiError(message, res.status);
+    throw new ApiError(message, res.status, extra);
   }
   return (res.status === 204 ? undefined : await res.json()) as T;
 }

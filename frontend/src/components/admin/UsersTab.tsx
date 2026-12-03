@@ -232,6 +232,7 @@ export default function UsersTab() {
                           <TableCell>
                             <Box sx={{ display: 'flex', gap: 0.5, flexWrap: 'wrap', alignItems: 'center' }}>
                               <ActiveChip active={u.active} />
+                              {u.lockedUntil && <Chip size="small" label="Locked" color="error" variant="outlined" />}
                               {!u.hasPassword ? (
                                 <Chip size="small" label="No password" variant="outlined" sx={{ color: colors.muted }} />
                               ) : u.mustChangePassword ? (

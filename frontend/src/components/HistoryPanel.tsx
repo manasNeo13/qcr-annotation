@@ -49,8 +49,9 @@ export default function HistoryPanel({ doc }: { doc: DocumentItem }) {
             // Left/top room so the latest dot's ring isn't clipped; right room for the scrollbar.
             p: '4px 8px 4px 4px',
             position: 'relative',
-            maxHeight: { xs: 280, md: 360 },
-            overflowY: 'auto',
+            // Wide screens: the capture page's right column scrolls → no box-in-box scroll here.
+            maxHeight: { xs: 280, md: 'none' },
+            overflowY: { xs: 'auto', md: 'visible' },
             '&:focus-visible': { outline: `2px solid ${colors.primary}`, outlineOffset: 2, borderRadius: '4px' },
           }}
         >

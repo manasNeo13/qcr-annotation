@@ -73,6 +73,7 @@ router.post('/users/:key/password', async (req, res) => {
   const { password } = parse(z.object({ password: newPassword }).strict(), req.body ?? {});
   res.json(await admin.setTemporaryPassword(req.params.key, password, by(req)));
 });
+router.post('/users/:key/unlock', async (req, res) => res.json(await admin.unlockUser(req.params.key, by(req))));
 
 router.get('/stores', async (_req, res) => res.json(await admin.storeOptions()));
 router.get('/clients', async (_req, res) => res.json(await admin.clientOptions()));
@@ -121,7 +122,8 @@ router.post('/split/divide', async (req, res) => {
 });
 
 router.get('/audit', async (req, res) => {
-  const q = parse(z.object(PAGE), req.query);
+  // kind: all (default, same as before) · changes (admin edits) · logins (sign-in events)
+  const q = parse(z.object({ ...PAGE, kind: z.enum(['all', 'changes', 'logins']).optional().default('all') }), req.query);
   res.json({ ...(await admin.listAudit(q)), page: q.page, pageSize: q.pageSize });
 });
 

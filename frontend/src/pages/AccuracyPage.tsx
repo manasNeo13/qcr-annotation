@@ -5,6 +5,9 @@ import {
   Alert,
   Box,
   Button,
+  ButtonBase,
+  Chip,
+  Collapse,
   LinearProgress,
   Paper,
   Skeleton,
@@ -15,8 +18,15 @@ import {
   TableHead,
   TablePagination,
   TableRow,
+  ToggleButton,
+  ToggleButtonGroup,
+  Tooltip,
   Typography,
 } from '@mui/material';
+import InfoIcon from '@mui/icons-material/InfoOutlined';
+import HelpIcon from '@mui/icons-material/HelpOutlineOutlined';
+import ExpandIcon from '@mui/icons-material/ExpandMore';
+import AutoIcon from '@mui/icons-material/AutoAwesomeOutlined';
 import DownloadIcon from '@mui/icons-material/FileDownloadOutlined';
 import TextIcon from '@mui/icons-material/ArticleOutlined';
 import InboxIcon from '@mui/icons-material/InboxOutlined';
@@ -26,7 +36,7 @@ import DateRangeFilter from '../components/DateRangeFilter';
 import { ScopeFilters } from '../components/ListToolbar';
 import PageBreadcrumbs from '../components/PageBreadcrumbs';
 import { carryParams, useListState } from '../hooks/useListState';
-import type { AccCounts, AccField, AccResult, AccSource, AccuracyReport, StatsFilter } from '../types';
+import type { AccCounts, AccField, AccResult, AccSource, AccuracyReport, AccuracyView, StatsFilter } from '../types';
 import { colors } from '../theme';
 import { clientLabel, NO_CLIENT } from '../utils/clients';
 import { rangeLabel } from '../utils/format';
@@ -50,6 +60,100 @@ const RESULT_SX: Record<AccResult, object> = {
   nv_abstain: { color: colors.muted },
 };
 
+/*
+ * Plain-word labels (2026-12-02). OLD_LABELS — revert to these if asked:
+ *   With truth | Held (NA) | Coverage | Not-visible: answered / abstained | Near misses
+ *   "N 1st-vs-last day" / "N punctuation" | "(not visible)"
+ *   Score card line: "{right} / {answered} answered · {held} held (NA)"
+ */
+const COL = {
+  field: { label: 'Field', tip: 'MRP, MFD (made on), Expiry or Batch. "All fields" = the four added up.' },
+  source: { label: 'Source', tip: 'Model = what our scan read. Operator (GRN) = what the store person typed in the GRN sheet.' },
+  n: { label: 'Has approved value', tip: 'How many fields have an approved (correct) value to check against.' },
+  right: { label: 'Right', tip: 'Gave a value and it matches the approved value.' },
+  wrong: { label: 'Wrong', tip: 'Gave a value but it does not match the approved value.' },
+  held: { label: 'Left blank', tip: 'Gave no value at all. Not counted as right or wrong.' },
+  accuracy: { label: 'Accuracy', tip: 'Out of the values given, how many were right. Right ÷ (Right + Wrong). Example: 90 right, 10 wrong = 90%.' },
+  coverage: { label: 'Answered %', tip: 'How often a value was given at all. Example: 100 fields, 80 filled in = 80%.' },
+  nv: {
+    label: 'Not on photo: gave value / left blank',
+    tip: 'Fields not printed on the pack (approved value is blank). "Gave value" = filled something in anyway (counted as a mistake). "Left blank" = correctly left empty.',
+  },
+  near: { label: 'Almost right', tip: 'Wrong only by a small thing: the day of month (1st vs last day), or dots/dashes in the batch.' },
+} as const;
+
+/** Column header with ⓘ hover explanation. */
+function HeadCell({ col, num }: { col: keyof typeof COL; num?: boolean }) {
+  const c = COL[col];
+  return (
+    <TableCell sx={num ? numSx : undefined}>
+      <Tooltip title={c.tip} arrow placement="top">
+        <Box component="span" sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5, cursor: 'help' }}>
+          {c.label}
+          <InfoIcon sx={{ fontSize: 14, color: colors.subtle }} />
+        </Box>
+      </Tooltip>
+    </TableCell>
+  );
+}
+
+const HELP_KEY = 'qcr.accuracyHelpClosed';
+
+/** "How to read this page" — open by default, remembers if folded. */
+function HowToRead() {
+  const [open, setOpen] = useState(() => {
+    try {
+      return localStorage.getItem(HELP_KEY) !== '1';
+    } catch {
+      return true;
+    }
+  });
+  const toggle = () => {
+    const next = !open;
+    setOpen(next);
+    try {
+      localStorage.setItem(HELP_KEY, next ? '0' : '1');
+    } catch {
+      /* ignore */
+    }
+  };
+  const dot = (c: string) => <Box component="span" sx={{ display: 'inline-block', width: 10, height: 10, borderRadius: '50%', bgcolor: c, mr: 0.75 }} />;
+  return (
+    <Paper sx={{ mt: 2, border: `1px solid ${colors.border}`, boxShadow: 'none' }}>
+      <ButtonBase onClick={toggle} aria-expanded={open} sx={{ width: '100%', justifyContent: 'space-between', px: 2, py: 1.25 }}>
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+          <HelpIcon sx={{ fontSize: 20, color: colors.brandDark }} />
+          <Typography sx={{ fontWeight: 700 }}>How to read this page</Typography>
+        </Box>
+        <ExpandIcon sx={{ transform: open ? 'rotate(180deg)' : 'none', transition: 'transform .2s', color: colors.muted }} />
+      </ButtonBase>
+      <Collapse in={open}>
+        <Box sx={{ px: 2, pb: 2, fontSize: 13.5, color: colors.textDark, '& p': { m: 0, mb: 1 }, maxWidth: 980 }}>
+          <p>
+            When a capture is <b>approved</b>, its values become the <b>correct answer</b>. This page checks how often two sources got that
+            correct answer:
+          </p>
+          <p>
+            {dot(BLUE)}
+            <b>Model</b> — what our scan read from the photo. {dot(AMBER)}
+            <b>Operator (GRN)</b> — what the store person typed in the GRN sheet.
+          </p>
+          <p>
+            Only captures where the operator <b>changed something in the GRN</b> and that are <b>approved</b> are counted.
+          </p>
+          <p>
+            <b>Sections:</b> <b>Winner</b> = per field, who got it right. <b>All fields / Changed in GRN / Not changed</b> = the same scores, split
+            by whether the operator changed that field. <b>Errors</b> = every single mistake; click one to see the photo.
+          </p>
+          <p style={{ marginBottom: 0 }}>
+            Hover the <InfoIcon sx={{ fontSize: 14, verticalAlign: 'middle', color: colors.subtle }} /> next to any column name for what it means.
+          </p>
+        </Box>
+      </Collapse>
+    </Paper>
+  );
+}
+
 const pc = (v: number | null) => (v == null ? '–' : `${v}%`);
 /** ISO day → DD/MM/YYYY (as the pack prints it). Other values as is. */
 const show = (v: string | null | undefined) => {
@@ -65,6 +169,15 @@ const groupTitle = (k: string) =>
       : k === 'NOT_EDITED'
         ? 'Fields the operator did not change'
         : `Client ${clientLabel(k.slice(7) || NO_CLIENT)}`;
+/** One plain line under each score section title. */
+const groupHint = (k: string) =>
+  k === 'ALL'
+    ? 'Scores for every field of every counted capture. Start here for the overall picture.'
+    : k === 'EDITED'
+      ? 'Only fields the operator changed in the GRN sheet. Shows who was right when the two disagreed.'
+      : k === 'NOT_EDITED'
+        ? 'Fields the operator left as the scan read them. Usually high for both, since they agree.'
+        : 'Same scores, only for this client.';
 
 const numSx = { textAlign: 'right', whiteSpace: 'nowrap' } as const;
 const allRowSx = { '& td': { fontWeight: 700, borderTop: `2px solid ${colors.textDark}` } };
@@ -87,7 +200,7 @@ function Kpi({ name, c }: { name: string; c: AccCounts }) {
       <Typography sx={{ fontWeight: 700, color: colors.muted, fontSize: 13 }}>{name} · accuracy</Typography>
       <Typography sx={{ fontSize: 28, fontWeight: 700, color: colors.textDark, lineHeight: 1.2, mt: 0.5 }}>{pc(c.accuracy)}</Typography>
       <Typography sx={{ fontSize: 12.5, color: colors.muted }}>
-        {c.right} / {c.answered} answered · {c.held} held (NA)
+        Got {c.right} of {c.answered} right · {c.held} left blank
       </Typography>
     </Paper>
   );
@@ -95,16 +208,19 @@ function Kpi({ name, c }: { name: string; c: AccCounts }) {
 
 function WinnerTable({ rep }: { rep: AccuracyReport }) {
   return (
-    <Box2 title="Winner — who matched the approved value" hint="Fields where the approved value has a value. A source with no value counts as not right here.">
+    <Box2
+      title="Winner — who matched the approved value"
+      hint="For each field: did both get it right, only the Model, only the Operator, or neither? Only fields printed on the pack are counted; a blank answer counts as not right here."
+    >
       <TableContainer sx={{ overflowX: 'auto' }}>
         <Table size="small">
           <TableHead>
             <TableRow>
-              <TableCell>Field</TableCell>
+              <HeadCell col="field" />
               <TableCell sx={numSx}>Both right</TableCell>
-              <TableCell sx={numSx}>Only Model</TableCell>
-              <TableCell sx={numSx}>Only operator</TableCell>
-              <TableCell sx={numSx}>Neither</TableCell>
+              <TableCell sx={{ ...numSx, color: BLUE }}>Only Model</TableCell>
+              <TableCell sx={{ ...numSx, color: AMBER }}>Only operator</TableCell>
+              <TableCell sx={{ ...numSx, color: 'error.dark' }}>Neither</TableCell>
             </TableRow>
           </TableHead>
           <TableBody>
@@ -128,10 +244,10 @@ function WinnerTable({ rep }: { rep: AccuracyReport }) {
   );
 }
 
-function GroupBox({ title, g }: { title: string; g: AccuracyReport['groups'][string] }) {
+function GroupBox({ title, hint, g }: { title: string; hint: string; g: AccuracyReport['groups'][string] }) {
   const all = g.ALL;
   return (
-    <Box2 title={title}>
+    <Box2 title={title} hint={hint}>
       {all && (
         <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1.5, p: 2, pb: 0 }}>
           {SOURCES.map((s) => (
@@ -143,16 +259,16 @@ function GroupBox({ title, g }: { title: string; g: AccuracyReport['groups'][str
         <Table size="small">
           <TableHead>
             <TableRow>
-              <TableCell>Field</TableCell>
-              <TableCell>Source</TableCell>
-              <TableCell sx={numSx}>With truth</TableCell>
-              <TableCell sx={numSx}>Right</TableCell>
-              <TableCell sx={numSx}>Wrong</TableCell>
-              <TableCell sx={numSx}>Held (NA)</TableCell>
-              <TableCell sx={numSx}>Accuracy</TableCell>
-              <TableCell sx={numSx}>Coverage</TableCell>
-              <TableCell sx={numSx}>Not-visible: answered / abstained</TableCell>
-              <TableCell>Near misses</TableCell>
+              <HeadCell col="field" />
+              <HeadCell col="source" />
+              <HeadCell col="n" num />
+              <HeadCell col="right" num />
+              <HeadCell col="wrong" num />
+              <HeadCell col="held" num />
+              <HeadCell col="accuracy" num />
+              <HeadCell col="coverage" num />
+              <HeadCell col="nv" num />
+              <HeadCell col="near" />
             </TableRow>
           </TableHead>
           <TableBody>
@@ -174,7 +290,7 @@ function GroupBox({ title, g }: { title: string; g: AccuracyReport['groups'][str
                       {c.nv_answered} / {c.nv_abstain}
                     </TableCell>
                     <TableCell sx={{ color: colors.muted, whiteSpace: 'nowrap' }}>
-                      {[c.day_conv ? `${c.day_conv} 1st-vs-last day` : '', c.punct ? `${c.punct} punctuation` : ''].filter(Boolean).join(' ')}
+                      {[c.day_conv ? `${c.day_conv} only day of month off` : '', c.punct ? `${c.punct} only dots/dashes off` : ''].filter(Boolean).join(' · ')}
                     </TableCell>
                   </TableRow>
                 );
@@ -193,7 +309,10 @@ function ErrorsTable({ rep, onOpen }: { rep: AccuracyReport; onOpen: (id: string
   const last = Math.max(0, Math.ceil(list.length / ERR_PAGE) - 1);
   const p = Math.min(page, last);
   return (
-    <Box2 title={`Errors (${list.length})`} hint="Fields where at least one source was wrong. Click a row to open the capture.">
+    <Box2
+      title={`Errors (${list.length})`}
+      hint="Every field where the Model or the Operator got it wrong. Red = wrong, grey = left blank. Click a row to open the capture and see the photo."
+    >
       <TableContainer sx={{ overflowX: 'auto' }}>
         <Table size="small">
           <TableHead>
@@ -233,7 +352,7 @@ function ErrorsTable({ rep, onOpen }: { rep: AccuracyReport; onOpen: (id: string
                   {LABEL[m.field]}
                   {m.edited && <Box component="span" sx={{ color: colors.muted }}> (edited)</Box>}
                 </TableCell>
-                <TableCell sx={{ fontWeight: 700 }}>{m.truth == null ? '(not visible)' : show(m.truth)}</TableCell>
+                <TableCell sx={{ fontWeight: 700 }}>{m.truth == null ? '(not on photo)' : show(m.truth)}</TableCell>
                 {SOURCES.map((s) => (
                   <TableCell key={s} sx={RESULT_SX[m.vals[s][1]]}>
                     {show(m.vals[s][0]) || '—'}
@@ -264,23 +383,23 @@ function ErrorsTable({ rep, onOpen }: { rep: AccuracyReport; onOpen: (id: string
 function reportText(rep: AccuracyReport, when: string) {
   const pad = (v: Cell, n: number, right = true) => (right ? String(v ?? '').padStart(n) : String(v ?? '').padEnd(n));
   const L = [
-    `QCR captures ${when} - Model and GRN accuracy vs approved values (${rep.approved} of ${rep.total} GRN-edited captures approved)`,
-    'accuracy = right / (right + wrong); empty value = held = NA, not counted | coverage = answered / with truth',
+    `QCR captures ${when} - Model and GRN accuracy vs approved values (${rep.approved} of ${rep.total} ${poolName(rep)} captures approved)`,
+    'accuracy = right / (right + wrong); blank = no value given, not counted | answered% = values given / fields with an approved value',
   ];
   for (const gk of rep.order) {
     L.push('', `=== ${groupTitle(gk)}`);
-    L.push(`${pad('field', 10, false)}| ${pad('source', 15, false)}| ${pad('n', 5)} ${pad('right', 6)} ${pad('wrong', 6)} ${pad('held', 5)} | ${pad('accuracy', 8)} ${pad('coverage', 8)} | notes`);
+    L.push(`${pad('field', 10, false)}| ${pad('source', 15, false)}| ${pad('approved', 8)} ${pad('right', 6)} ${pad('wrong', 6)} ${pad('blank', 5)} | ${pad('accuracy', 8)} ${pad('answered%', 9)} | notes`);
     for (const fl of ROWS) {
       for (const s of SOURCES) {
         const c = rep.groups[gk]?.[fl]?.[s];
         if (!c) continue;
         const notes = [
-          c.nv_answered ? `${c.nv_answered} answered where truth not visible` : '',
-          c.day_conv ? `${c.day_conv} wrong only by 1st-vs-last day` : '',
-          c.punct ? `${c.punct} wrong only by punctuation` : '',
+          c.nv_answered ? `${c.nv_answered} gave a value where nothing is on the photo` : '',
+          c.day_conv ? `${c.day_conv} wrong only by day of month` : '',
+          c.punct ? `${c.punct} wrong only by dots/dashes` : '',
         ].filter(Boolean);
         L.push(
-          `${pad(LABEL[fl], 10, false)}| ${pad(SRC_LABEL[s], 15, false)}| ${pad(c.n, 5)} ${pad(c.right, 6)} ${pad(c.wrong, 6)} ${pad(c.held, 5)} | ${pad(pc(c.accuracy), 8)} ${pad(pc(c.coverage), 8)} | ${notes.join('; ')}`,
+          `${pad(LABEL[fl], 10, false)}| ${pad(SRC_LABEL[s], 15, false)}| ${pad(c.n, 8)} ${pad(c.right, 6)} ${pad(c.wrong, 6)} ${pad(c.held, 5)} | ${pad(pc(c.accuracy), 8)} ${pad(pc(c.coverage), 9)} | ${notes.join('; ')}`,
         );
       }
     }
@@ -340,6 +459,18 @@ function accuracyCsv(rep: AccuracyReport) {
   return toCsv(lines);
 }
 
+/** "GRN-edited" (operator changed a value) or "GRN-updated" (any GRN uploaded, auto approved included). */
+const poolName = (rep: AccuracyReport) => (rep.view === 'all' ? 'GRN-updated' : 'GRN-edited');
+
+const VIEW_KEY = 'accuracy.view';
+const readView = (): AccuracyView => {
+  try {
+    return sessionStorage.getItem(VIEW_KEY) === 'all' ? 'all' : 'edited';
+  } catch {
+    return 'edited';
+  }
+};
+
 /** Model and GRN vs approved values (ground truth). Approved captures only, capture day (IST). */
 export default function AccuracyPage() {
   const state = useListState();
@@ -347,16 +478,25 @@ export default function AccuracyPage() {
   const { can } = useAccess();
   const { params, filter, latest, needDefaultDate, setRange } = state;
   const sf: StatsFilter = { from: filter.from, to: filter.to, client: filter.client };
+  const [view, setViewState] = useState<AccuracyView>(readView);
+  const setView = (v: AccuracyView) => {
+    setViewState(v);
+    try {
+      sessionStorage.setItem(VIEW_KEY, v);
+    } catch {
+      /* private mode */
+    }
+  };
 
   const { data, isLoading, isFetching, isError, error, refetch } = useQuery({
-    queryKey: ['accuracy', sf],
-    queryFn: () => api.getAccuracy(sf),
+    queryKey: ['accuracy', sf, view],
+    queryFn: () => api.getAccuracy(sf, view),
     placeholderData: keepPreviousData,
     enabled: !needDefaultDate,
   });
   const loading = isLoading || needDefaultDate;
   const when = rangeLabel(filter.from, filter.to);
-  const tag = filter.from ? (filter.to && filter.to !== filter.from ? `${filter.from}_${filter.to}` : filter.from) : 'all';
+  const tag = `${filter.from ? (filter.to && filter.to !== filter.from ? `${filter.from}_${filter.to}` : filter.from) : 'all'}${view === 'all' ? '_grn-updated' : ''}`;
 
   // Detail page: prev/next walks approved captures in this range; Back returns here.
   const open = (id: string) => {
@@ -374,6 +514,20 @@ export default function AccuracyPage() {
         <Box sx={{ p: { xs: 1.5, sm: 2 }, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 1 }}>
           <DateRangeFilter from={filter.from} to={filter.to} latest={latest} scope={state.scope} onChange={(a, b) => setRange(a, b)} />
           <ScopeFilters state={state} />
+          <ToggleButtonGroup
+            size="small"
+            exclusive
+            value={view}
+            onChange={(_, v: AccuracyView | null) => v && setView(v)}
+            aria-label="Which captures"
+          >
+            <Tooltip title="Only captures where the operator changed a value in GRN">
+              <ToggleButton value="edited">GRN edited</ToggleButton>
+            </Tooltip>
+            <Tooltip title="Every capture with GRN uploaded — auto-approved ones included">
+              <ToggleButton value="all">All GRN updated</ToggleButton>
+            </Tooltip>
+          </ToggleButtonGroup>
           <Box sx={{ flex: 1 }} />
           <Button
             variant="outlined"
@@ -424,18 +578,31 @@ export default function AccuracyPage() {
               Model and GRN compared to approved values
             </Typography>
             <Typography sx={{ fontSize: 13, color: colors.muted, mt: 0.5, maxWidth: 980 }}>
-              {data.approved} of {data.total} GRN-edited captures approved · captured {when}
-              {data.approved < data.total ? ' — partial results, will change as approval continues' : ''}.{' '}
-              <b>Accuracy</b> = right ÷ (right + wrong). <b>Held</b> = the source has no value; it is treated as NA and left out of
-              accuracy. <b>Coverage</b> = answered ÷ fields with truth. <b>Not visible</b> = approved value is blank (not on the photo).
+              {data.approved} of {data.total} {poolName(data)} captures approved · captured {when}
+              {data.approved < data.total ? ' — partial results, will change as more captures get approved' : ''}.
             </Typography>
+            {!!data.autoIncluded && (
+              <Chip
+                icon={<AutoIcon />}
+                label={`${data.autoIncluded.toLocaleString('en-IN')} auto-approved capture${data.autoIncluded === 1 ? '' : 's'} included — scan matched GRN on all fields`}
+                sx={{ mt: 1, fontWeight: 600, bgcolor: colors.brandSoft, color: colors.brandDark, '& .MuiChip-icon': { color: colors.brandDark } }}
+              />
+            )}
+            {!!data.autoSkipped && (
+              <Chip
+                icon={<AutoIcon />}
+                label={`${data.autoSkipped.toLocaleString('en-IN')} auto-approved capture${data.autoSkipped === 1 ? '' : 's'} not counted — scan matched GRN on all fields`}
+                sx={{ mt: 1, fontWeight: 600, bgcolor: colors.brandSoft, color: colors.brandDark, '& .MuiChip-icon': { color: colors.brandDark } }}
+              />
+            )}
           </Box>
+          <HowToRead />
 
           {!data.approved ? (
             <Paper sx={{ mt: 2, py: 8, px: 3, textAlign: 'center', color: 'text.secondary' }}>
               <InboxIcon sx={{ fontSize: 48, color: colors.subtle }} />
               <Typography variant="h5" sx={{ mt: 1 }}>
-                No approved GRN-edited captures in this range
+                No approved {poolName(data)} captures in this range
               </Typography>
               <Typography>Approve captures on the capture page, or pick another date or client.</Typography>
             </Paper>
@@ -443,7 +610,7 @@ export default function AccuracyPage() {
             <>
               <WinnerTable rep={data} />
               {order.map((gk) => (
-                <GroupBox key={gk} title={groupTitle(gk)} g={data.groups[gk]} />
+                <GroupBox key={gk} title={groupTitle(gk)} hint={groupHint(gk)} g={data.groups[gk]} />
               ))}
               {data.mismatches.length > 0 && <ErrorsTable key={JSON.stringify(sf)} rep={data} onOpen={open} />}
             </>

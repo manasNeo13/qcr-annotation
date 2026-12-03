@@ -95,10 +95,19 @@ function diff(before, after) {
   return out;
 }
 
-export async function listAudit({ page, pageSize }) {
+/** Sign-in / own-password entries (written by routes/auth.js); everything else = admin changes. */
+const AUTH_ACTIONS = /^(login|password)\./;
+const KIND_FILTER = {
+  all: {},
+  changes: { action: { $not: AUTH_ACTIONS } },
+  logins: { action: AUTH_ACTIONS },
+};
+
+export async function listAudit({ page, pageSize, kind = 'all' }) {
+  const filter = KIND_FILTER[kind] ?? {};
   const [total, items] = await Promise.all([
-    audit().countDocuments(),
-    audit().find({}).sort({ at: -1, _id: -1 }).skip((page - 1) * pageSize).limit(pageSize).toArray(),
+    audit().countDocuments(filter),
+    audit().find(filter).sort({ at: -1, _id: -1 }).skip((page - 1) * pageSize).limit(pageSize).toArray(),
   ]);
   return {
     total,
@@ -177,6 +186,8 @@ const toUser = (u) => ({
   clients: clientsOf(u),
   hasPassword: !!u.password,
   mustChangePassword: u.must_change_password === true,
+  // Lockout (optional fields; missing = not locked). Expired locks read as unlocked.
+  lockedUntil: u.locked_until instanceof Date && u.locked_until > new Date() ? u.locked_until.toISOString() : null,
   createdAt: (u.createdAt instanceof Date ? u.createdAt : u.timestamp instanceof Date ? u.timestamp : null)?.toISOString() ?? null,
 });
 
@@ -334,10 +345,24 @@ export async function setTemporaryPassword(key, password, by) {
   if (!u.email) throw new HttpError(400, 'Add an email first — users sign in with email');
   await users().updateOne(
     { _id: cur._id },
-    { $set: { password: await hashPassword(password), must_change_password: true, updatedAt: new Date() } },
+    {
+      $set: { password: await hashPassword(password), must_change_password: true, updatedAt: new Date() },
+      // New password from admin → also lift any lockout.
+      $unset: { failed_login_count: '', last_failed_login_at: '', locked_until: '' },
+    },
   );
   await log(by, 'user.password', { type: 'user', id: u.key, name: u.name }, { password: { from: u.hasPassword ? 'set' : null, to: 'temporary' } });
-  return { ...u, hasPassword: true, mustChangePassword: true };
+  return { ...u, hasPassword: true, mustChangePassword: true, lockedUntil: null };
+}
+
+/** Admin lifts a sign-in lockout (too many wrong passwords) before it expires on its own. */
+export async function unlockUser(key, by) {
+  const cur = await users().findOne(byKey(key));
+  if (!cur) throw new HttpError(404, 'User not found');
+  const u = toUser(cur);
+  await users().updateOne({ _id: cur._id }, { $unset: { failed_login_count: '', last_failed_login_at: '', locked_until: '' } });
+  await log(by, 'user.unlock', { type: 'user', id: u.key, name: u.name }, { locked: { from: !!u.lockedUntil, to: false } });
+  return { ...u, lockedUntil: null };
 }
 
 // ── Roles ────────────────────────────────────────────────────────────────

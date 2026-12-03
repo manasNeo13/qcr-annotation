@@ -1,0 +1,279 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Router } from 'express';
+import archiver from 'archiver';
+import { z } from 'zod';
+import { HttpError } from '../lib/httpError.js';
+import { parse } from '../lib/validation.js';
+import { requireAuth } from '../middleware/auth.js';
+import { accessOf } from '../middleware/permissions.js';
+import { repo } from '../repos/index.js';
+import { signBlobUrl } from '../services/sas.js';
+import { COLUMN_KEYS, renderPlot } from '../services/plotImage.js';
+
+/**
+ * Plotted images (NHQ only), capture day range in IST:
+ *   GET    /plots/count ?from&to&client&grnUpdated&grnEdited → { captures, stores: [{ code, count }], noStore, max }
+ *   POST   /plots/jobs  ?…&columns=captured,grn,sdk,dash     → start background job → job status
+ *   GET    /plots/jobs/current                                → caller's latest job (or null)
+ *   GET    /plots/jobs/:id                                    → { status, total, done, failed, … }
+ *   DELETE /plots/jobs/:id                                    → cancel / throw away
+ *   GET    /plots/jobs/:id/file?key=…                         → finished ZIP (key = one-time secret, plain browser link)
+ * Job works in batches of 200 (6 at a time) into a temp ZIP: no request timeout, page shows progress.
+ * ZIP: <STORE>/<0001>_<requestId>.png, serial per store, oldest first. No store code → NO-STORE/.
+ * Jobs live in memory: a server restart drops them (temp files cleaned on start).
+ */
+const router = Router();
+
+// ── Jobs ──────────────────────────────────────────────────────────────────
+const BATCH = 200;
+const KEEP_MS = 60 * 60_000; // finished ZIP kept 1 h
+const TMP_DIR = path.join(os.tmpdir(), 'qcr-plots');
+fs.rmSync(TMP_DIR, { recursive: true, force: true });
+fs.mkdirSync(TMP_DIR, { recursive: true });
+
+/** id → { id, key, userId, status: running|done|failed|cancelled, total, done, failed, name, file, error, startedAt, finishedAt } */
+const jobs = new Map();
+
+const view = (j) =>
+  j && {
+    id: j.id,
+    status: j.status,
+    total: j.total,
+    done: j.done,
+    failed: j.failed.length,
+    name: j.name,
+    error: j.error ?? null,
+    startedAt: j.startedAt,
+    finishedAt: j.finishedAt ?? null,
+    // Plain link (no login header needed) → browser saves the file itself, no memory blow-up.
+    download: j.status === 'done' ? `/plots/jobs/${j.id}/file?key=${j.key}` : null,
+  };
+
+function dropJob(j) {
+  j.cancel = true;
+  jobs.delete(j.id);
+  if (j.file) fs.rm(j.file, { force: true }, () => {});
+}
+
+// Old jobs out every 5 min.
+setInterval(() => {
+  const now = Date.now();
+  for (const j of jobs.values()) if (j.status !== 'running' && now - (j.finishedAt ?? j.startedAt) > KEEP_MS) dropJob(j);
+}, 5 * 60_000).unref();
+
+// File route first: checked by job secret, not login header.
+router.get('/jobs/:id/file', (req, res, next) => {
+  const j = jobs.get(req.params.id);
+  const ok = j && typeof req.query.key === 'string' && req.query.key.length === j.key.length &&
+    crypto.timingSafeEqual(Buffer.from(req.query.key), Buffer.from(j.key));
+  if (!ok) return next(new HttpError(404, 'Download expired — make the images again'));
+  if (j.status !== 'done') return next(new HttpError(409, 'Images not ready yet'));
+  res.download(j.file, `${j.name}.zip`, (e) => e && !res.headersSent && next(e));
+});
+
+router.use(requireAuth, async (req, _res, next) => {
+  try {
+    req.access ??= await accessOf(req.user);
+    if (!req.access.superAdmin) throw new HttpError(403, 'Only NHQ users can download plotted images');
+    next();
+  } catch (e) {
+    next(e);
+  }
+});
+
+const MAX_CAPTURES = 5000;
+const PARALLEL = 6;
+const FETCH_TIMEOUT_MS = 30_000;
+export const NO_STORE = 'NO-STORE';
+
+const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Date must be YYYY-MM-DD');
+const flag = z
+  .union([z.boolean(), z.string()])
+  .optional()
+  .transform((v) => v === true || v === 'true' || v === '1');
+const schema = z
+  .object({
+    from: day,
+    to: day,
+    client: z.string().trim().max(100).optional(),
+    grnUpdated: flag,
+    grnEdited: flag,
+    columns: z
+      .string()
+      .optional()
+      .transform((v) => {
+        const picked = (v ?? 'captured,grn').split(',').map((s) => s.trim());
+        return COLUMN_KEYS.filter((k) => picked.includes(k)); // fixed order
+      }),
+  })
+  .transform((v) => (v.from <= v.to ? v : { ...v, from: v.to, to: v.from }));
+
+async function load(req) {
+  const f = parse(schema, req.query);
+  const rows = await repo.documents.plotRows({ ...f, client: f.client || undefined }, req.user);
+  return { f, rows };
+}
+
+function storeCounts(rows) {
+  const m = new Map();
+  for (const r of rows) {
+    const k = r.storeCode || NO_STORE;
+    m.set(k, (m.get(k) ?? 0) + 1);
+  }
+  return m;
+}
+
+router.get('/count', async (req, res) => {
+  const { rows } = await load(req);
+  const m = storeCounts(rows);
+  const noStore = m.get(NO_STORE) ?? 0;
+  m.delete(NO_STORE);
+  res.json({
+    captures: rows.length,
+    stores: [...m].sort(([a], [b]) => a.localeCompare(b)).map(([code, count]) => ({ code, count })),
+    noStore,
+    max: MAX_CAPTURES,
+  });
+});
+
+const safe = (s) => String(s || '').replace(/[^\w.-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80);
+
+async function fetchPhoto(ref) {
+  if (!ref) return null;
+  if (ref.startsWith('data:')) {
+    const i = ref.indexOf(',');
+    return i > 0 ? Buffer.from(ref.slice(i + 1), ref.slice(0, i).includes('base64') ? 'base64' : 'utf8') : null;
+  }
+  const url = signBlobUrl(ref);
+  if (!url || !/^https?:/i.test(url)) return null;
+  try {
+    const r = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+    return r.ok ? Buffer.from(await r.arrayBuffer()) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Make every image into a temp ZIP, 200 per batch; progress on the job. */
+async function runJob(j, rows, columns) {
+  const out = fs.createWriteStream(j.file);
+  const zip = archiver('zip', { zlib: { level: 1 } });
+  const closed = new Promise((ok, bad) => {
+    out.on('close', ok);
+    out.on('error', bad);
+    zip.on('error', bad);
+  });
+  zip.pipe(out);
+
+  // Serial per store, oldest first (rows come sorted by capture time).
+  const next4 = new Map();
+  const tasks = rows.map((r) => {
+    const store = r.storeCode || NO_STORE;
+    const n = (next4.get(store) ?? 0) + 1;
+    next4.set(store, n);
+    const serial = String(n).padStart(4, '0');
+    return { r, store, serial, file: `${safe(store)}/${serial}_${safe(r.requestId || r.id)}.png` };
+  });
+
+  for (let b = 0; b < tasks.length && !j.cancel; b += BATCH) {
+    const batch = tasks.slice(b, b + BATCH);
+    for (let s = 0; s < batch.length && !j.cancel; s += PARALLEL) {
+      const chunk = batch.slice(s, s + PARALLEL);
+      const res = await Promise.allSettled(
+        chunk.map(async (t) => {
+          const photo = await fetchPhoto(t.r.photo);
+          return renderPlot(t.r, { columns, serial: t.serial, storeCode: t.store, photo });
+        }),
+      );
+      res.forEach((o, i) => {
+        const t = chunk[i];
+        if (o.status === 'fulfilled') zip.append(o.value, { name: t.file, store: true }); // PNG already compressed
+        else j.failed.push(`${t.file}\t${o.reason?.message ?? 'failed'}`);
+      });
+      j.done += chunk.length;
+    }
+  }
+  if (j.cancel) {
+    zip.abort();
+    out.destroy();
+    fs.rm(j.file, { force: true }, () => {});
+    return;
+  }
+  if (j.failed.length) zip.append(`Images that could not be made:\n${j.failed.join('\n')}\n`, { name: 'failed.txt' });
+  await zip.finalize();
+  await closed;
+}
+
+router.post('/jobs', async (req, res, next) => {
+  // One running job per user.
+  for (const j of jobs.values()) {
+    if (j.userId === String(req.user.id) && j.status === 'running') {
+      return next(new HttpError(409, 'Images are already being made — wait for them or cancel first'));
+    }
+  }
+  const { f, rows } = await load(req);
+  if (!f.columns.length) return next(new HttpError(400, 'Pick at least one column'));
+  if (!rows.length) return next(new HttpError(404, 'No captures for this filter'));
+  if (rows.length > MAX_CAPTURES) {
+    return next(new HttpError(413, `${rows.length} captures — max ${MAX_CAPTURES} per download. Pick fewer days.`));
+  }
+  // Older finished jobs of this user → gone (one ZIP on disk per user).
+  for (const j of jobs.values()) if (j.userId === String(req.user.id)) dropJob(j);
+
+  const id = crypto.randomUUID();
+  const j = {
+    id,
+    key: crypto.randomBytes(24).toString('hex'),
+    userId: String(req.user.id),
+    status: 'running',
+    total: rows.length,
+    done: 0,
+    failed: [],
+    name: ['plotted', f.from, f.to !== f.from ? f.to : '', safe(f.client)].filter(Boolean).join('_'),
+    file: path.join(TMP_DIR, `${id}.zip`),
+    startedAt: Date.now(),
+  };
+  jobs.set(id, j);
+  runJob(j, rows, f.columns)
+    .then(() => {
+      if (j.cancel) return;
+      j.status = 'done';
+      j.finishedAt = Date.now();
+    })
+    .catch((e) => {
+      console.error('[plots] job', id, e);
+      j.status = 'failed';
+      j.error = 'Could not make the ZIP — try again';
+      j.finishedAt = Date.now();
+      fs.rm(j.file, { force: true }, () => {});
+    });
+  res.status(202).json(view(j));
+});
+
+const mine = (req) => {
+  const j = jobs.get(req.params.id);
+  if (!j || j.userId !== String(req.user.id)) throw new HttpError(404, 'Job not found');
+  return j;
+};
+
+router.get('/jobs/current', (req, res) => {
+  const list = [...jobs.values()].filter((j) => j.userId === String(req.user.id) && j.status !== 'cancelled');
+  list.sort((a, b) => b.startedAt - a.startedAt);
+  res.json(view(list[0]) ?? null);
+});
+
+router.get('/jobs/:id', (req, res) => {
+  res.json(view(mine(req)));
+});
+
+router.delete('/jobs/:id', (req, res) => {
+  const j = mine(req);
+  j.status = 'cancelled';
+  dropJob(j);
+  res.status(204).end();
+});
+
+export default router;

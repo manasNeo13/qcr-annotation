@@ -5,6 +5,7 @@ import dayjs from 'dayjs';
 import { api } from '../api';
 import type { DayScope, EditKey, ListFilter, StatusFilter } from '../types';
 import { FILTERS } from '../utils/status';
+import { readDateMemory, saveDateMemory } from './dateMemory';
 
 const isStatus = (v: string | null): v is StatusFilter => FILTERS.some((f) => f.value === v);
 const DEFAULTS: Record<string, string> = { page: '1', status: 'all', q: '' };
@@ -98,10 +99,28 @@ export function useListState({ scoped = true }: { scoped?: boolean } = {}) {
   });
   const latest = latestInfo?.latest ?? null;
 
+  // No date in URL → last picked range (any page); first visit only → latest day with data.
+  const remembered = needDefaultDate ? readDateMemory() : null;
   useEffect(() => {
-    if (needDefaultDate && latestInfo) setRange(latest ?? undefined, latest ?? undefined);
+    if (!needDefaultDate) return;
+    const keepClient: Record<string, string> = scoped && !params.get('client') && remembered?.client ? { client: remembered.client } : {};
+    if (remembered?.all) return setRange(undefined, undefined, keepClient);
+    if (remembered?.from) return setRange(remembered.from, remembered.to ?? remembered.from, keepClient);
+    if (latestInfo) setRange(latest ?? undefined, latest ?? undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [needDefaultDate, latestInfo]);
+
+  // Remember range + client whenever it changes (shared across pages).
+  const rawClient = params.get('client') ?? undefined;
+  useEffect(() => {
+    if (needDefaultDate) return;
+    const prev = readDateMemory();
+    saveDateMemory({
+      ...(allDates ? { all: true } : { from: filter.from, to: filter.to }),
+      // Annotation pages have no client dropdown → keep remembered client.
+      client: scoped ? rawClient : prev?.client,
+    });
+  }, [needDefaultDate, allDates, filter.from, filter.to, rawClient, scoped]);
 
   // Debounced search → URL
   useEffect(() => {
