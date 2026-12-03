@@ -360,6 +360,7 @@ export default function ImageViewer({
   full: fullProp,
   onFullChange,
   fullFooter,
+  frameHeight,
 }: {
   src: string;
   alt: string;
@@ -367,7 +368,10 @@ export default function ImageViewer({
   full?: boolean;
   onFullChange?: (open: boolean) => void;
   fullFooter?: ReactNode;
+  /** Override the inline frame height (default fits the detail page). */
+  frameHeight?: object;
 }) {
+  const frameH = frameHeight ?? { xs: '45vh', md: 'clamp(320px, calc(100dvh - 260px), 720px)' };
   const [zoom, setZoom] = useState(1);
   const [fullOwn, setFullOwn] = useState(false);
   const full = fullProp ?? fullOwn;
@@ -446,7 +450,7 @@ export default function ImageViewer({
         <Box
           sx={{
             bgcolor: colors.background,
-            height: { xs: '45vh', md: 'clamp(320px, calc(100dvh - 260px), 720px)' },
+            height: frameH,
             display: 'flex',
             flexDirection: 'column',
             alignItems: 'center',
@@ -471,7 +475,7 @@ export default function ImageViewer({
           sx={{
             bgcolor: colors.background,
             // Fixed frame: whole image visible without page scroll.
-            height: { xs: '45vh', md: 'clamp(320px, calc(100dvh - 260px), 720px)' },
+            height: frameH,
             p: { xs: 1, sm: 1.5 },
           }}
         />

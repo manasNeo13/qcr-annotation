@@ -4,6 +4,7 @@ import { hashPassword, verifyPassword } from '../lib/password.js';
 import { changePasswordSchema, loginSchema, parse } from '../lib/validation.js';
 import { requireAuthAllowPending, signToken } from '../middleware/auth.js';
 import { accessOf } from '../middleware/permissions.js';
+import { env } from '../config/env.js';
 import { repo } from '../repos/index.js';
 
 const router = Router();
@@ -11,14 +12,57 @@ const router = Router();
 const DUMMY_HASH = `scrypt$${'0'.repeat(32)}$${'0'.repeat(128)}`;
 export const ACCOUNT_LOCKED_CODE = 'ACCOUNT_LOCKED';
 
-function lockedError(until) {
-  const secs = Math.max(1, Math.ceil((until.getTime() - Date.now()) / 1000));
+export const WRONG_PASSWORD_CODE = 'WRONG_PASSWORD';
+
+const steps = env.LOGIN_LOCK_STEPS_MS;
+/** Lock length after the count-th wrong password (count ≥ LOGIN_MAX_ATTEMPTS). */
+const lockMsFor = (count) => steps[Math.min(Math.max(count - env.LOGIN_MAX_ATTEMPTS, 0), steps.length - 1)];
+const waitText = (ms) => {
+  const secs = Math.max(1, Math.ceil(ms / 1000));
   const mins = Math.ceil(secs / 60);
-  const wait = secs < 60 ? `${secs} second${secs === 1 ? '' : 's'}` : `${mins} minute${mins === 1 ? '' : 's'}`;
-  const e = new HttpError(429, `Too many failed sign-in attempts. Account locked — try again in ${wait} or contact admin.`);
+  return secs < 60 ? `${secs} second${secs === 1 ? '' : 's'}` : `${mins} minute${mins === 1 ? '' : 's'}`;
+};
+
+/** count = wrong passwords so far → login page shows countdown + how long the next lock would be. */
+function lockedError(until, count = env.LOGIN_MAX_ATTEMPTS) {
+  const ms = until.getTime() - Date.now();
+  const e = new HttpError(429, `Too many failed sign-in attempts. Account locked — try again in ${waitText(ms)} or contact admin.`);
   e.code = ACCOUNT_LOCKED_CODE;
+  e.login = { retryAfter: Math.max(1, Math.ceil(ms / 1000)), nextLock: waitText(lockMsFor(count + 1)) };
   return e;
 }
+
+/** Wrong password, count = wrong tries so far (below the limit). */
+function wrongError(count) {
+  const left = Math.max(env.LOGIN_MAX_ATTEMPTS - count, 0);
+  const lock = waitText(lockMsFor(env.LOGIN_MAX_ATTEMPTS));
+  const e = new HttpError(
+    401,
+    `Invalid email or password. ${left} ${left === 1 ? 'try' : 'tries'} left before sign-in is locked for ${lock}.`,
+  );
+  e.code = WRONG_PASSWORD_CODE;
+  e.login = { attemptsLeft: left, maxAttempts: env.LOGIN_MAX_ATTEMPTS, lockFor: lock };
+  return e;
+}
+
+/**
+ * Unknown emails get the same "tries left" / lock answers (kept in memory only), so the login page
+ * never tells whether an account exists.
+ */
+const ghosts = new Map(); // email → { count, last, lockedUntil }
+function ghostFail(email) {
+  const now = Date.now();
+  if (ghosts.size > 10_000) ghosts.clear();
+  const g = ghosts.get(email);
+  const count = g && now - g.last < env.LOGIN_WINDOW_MS ? g.count + 1 : 1;
+  const lockedUntil = count >= env.LOGIN_MAX_ATTEMPTS ? new Date(now + lockMsFor(count)) : null;
+  ghosts.set(email, { count, last: now, lockedUntil });
+  return { count, lockedUntil };
+}
+const ghostLock = (email) => {
+  const g = ghosts.get(email);
+  return g?.lockedUntil && g.lockedUntil > new Date() ? g : null;
+};
 
 /**
  * Sign-in event → audit log, in the background: never awaited, never throws, so a slow or failing
@@ -52,23 +96,30 @@ router.post('/login', async (req, res) => {
   if (user?.lockedUntil && user.lockedUntil > new Date()) {
     await verifyPassword(password, DUMMY_HASH); // same timing as a normal attempt
     logAuth(req, 'login.blocked', user, email, { reason: 'Account locked', lockedUntil: user.lockedUntil.toISOString() });
-    throw lockedError(user.lockedUntil);
+    throw lockedError(user.lockedUntil, user.failedLoginCount);
+  }
+  const ghost = !user && ghostLock(email);
+  if (ghost) {
+    await verifyPassword(password, DUMMY_HASH);
+    throw lockedError(ghost.lockedUntil, ghost.count);
   }
 
   const ok = await verifyPassword(password, user?.passwordHash || DUMMY_HASH);
   if (!user || !ok) {
     if (user) {
-      const { lockedUntil } = await repo.users.recordFailedLogin(user.id);
+      const { lockedUntil, count } = await repo.users.recordFailedLogin(user.id);
       if (lockedUntil) {
         // this attempt hit the limit
         logAuth(req, 'login.locked', user, email, { reason: 'Too many wrong passwords', lockedUntil: lockedUntil.toISOString() });
-        throw lockedError(lockedUntil);
+        throw lockedError(lockedUntil, count);
       }
       logAuth(req, 'login.failed', user, email, { reason: 'Wrong password' });
-    } else {
-      logAuth(req, 'login.failed', null, email, { reason: 'No account for this email' });
+      throw wrongError(count);
     }
-    throw new HttpError(401, 'Invalid email or password');
+    logAuth(req, 'login.failed', null, email, { reason: 'No account for this email' });
+    const g = ghostFail(email);
+    if (g.lockedUntil) throw lockedError(g.lockedUntil, g.count);
+    throw wrongError(g.count);
   }
   if (user.failedLoginCount || user.lockedUntil) await repo.users.clearFailedLogins(user.id);
   if (!user.active) {

@@ -25,6 +25,8 @@ import StatsIcon from '@mui/icons-material/InsertChartOutlined';
 import AccuracyIcon from '@mui/icons-material/FactCheckOutlined';
 import UsersIcon from '@mui/icons-material/ManageAccountsOutlined';
 import UploadFileIcon from '@mui/icons-material/UploadFileOutlined';
+import PlotIcon from '@mui/icons-material/CollectionsOutlined';
+import PlottedImagesDialog from './PlottedImagesDialog';
 import { useAuth } from '../auth/AuthContext';
 import { useAccess } from '../auth/useAccess';
 import { api } from '../api';
@@ -32,6 +34,7 @@ import type { Permission } from '../utils/permissions';
 import { brandGrad, colors } from '../theme';
 import { clientLabel } from '../utils/clients';
 import { formatDate } from '../utils/format';
+import { dateMemoryQuery } from '../hooks/dateMemory';
 
 const NAV: { key: string; label: string; to: string; icon: ReactNode; perm: Permission }[] = [
   { key: 'documents', label: 'Annotation Table', to: '/documents', icon: <ListIcon fontSize="small" />, perm: 'view_documents' },
@@ -45,6 +48,7 @@ const NAV: { key: string; label: string; to: string; icon: ReactNode; perm: Perm
 function NavTabs() {
   const { pathname } = useLocation();
   const [params] = useSearchParams();
+  const navigate = useNavigate();
   const { can } = useAccess();
   const active = pathname.startsWith('/users')
     ? 'users'
@@ -64,6 +68,13 @@ function NavTabs() {
             key={n.key}
             component={RouterLink}
             to={n.to}
+            // List pages open on the last picked date range + client (read at click: the memory is
+            // saved right after a date change, so a link built while drawing could be one step old).
+            onClick={(e: React.MouseEvent) => {
+              if (n.key === 'users' || e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+              e.preventDefault();
+              navigate(`${n.to}${dateMemoryQuery()}`);
+            }}
             size="small"
             startIcon={n.icon}
             aria-current={on ? 'page' : undefined}
@@ -93,6 +104,7 @@ export default function AppLayout() {
   // Non-NHQ users see only their assigned clients.
   // Split team members see every client's old captures → no client notice.
   const myClients = me && !me.superAdmin && !me.splitTeam ? me.clients : null;
+  const [plotOpen, setPlotOpen] = useState(false);
   const noClient = !!myClients && myClients.length === 0;
   const navigate = useNavigate();
   const qc = useQueryClient();
@@ -132,6 +144,7 @@ export default function AppLayout() {
     let auto = 0;
     const days = new Map<string, number>();
     const failed: string[] = [];
+    const noCode: string[] = [];
     try {
       for (const [i, file] of files.entries()) {
         setUploadStep(files.length > 1 ? `${i + 1}/${files.length}` : '');
@@ -141,12 +154,13 @@ export default function AppLayout() {
           updated += r.updated;
           skipped += r.skipped;
           auto += r.autoApproved ?? 0;
+          if (!r.storeCode) noCode.push(file.name);
           for (const d of r.byDay ?? []) days.set(d.date, (days.get(d.date) ?? 0) + d.count);
           if (files.length === 1) {
             setSnack({
               open: true,
-              severity: 'success',
-              message: `${r.message} — ${r.inserted} inserted, ${r.updated} updated${r.autoApproved ? `, ${r.autoApproved} auto approved (values = GRN)` : ''}`,
+              severity: r.storeCode ? 'success' : 'warning',
+              message: `${r.message} — ${r.inserted} inserted, ${r.updated} updated${r.autoApproved ? `, ${r.autoApproved} auto approved (values = GRN)` : ''}${r.storeCode ? ` · store ${r.storeCode}` : ' · no store code in file name (e.g. SP9K_…xlsx)'}`,
               days: r.byDay ?? [],
             });
           }
@@ -165,8 +179,14 @@ export default function AppLayout() {
         const done = ok ? `${ok} of ${files.length} files uploaded — ${inserted} inserted, ${updated} updated, ${skipped} skipped rows${auto ? `, ${auto} auto approved` : ''}` : '';
         setSnack({
           open: true,
-          severity: !failed.length ? 'success' : ok ? 'warning' : 'error',
-          message: [done, ...(failed.length ? [`Failed: ${failed.join(' · ')}`] : [])].filter(Boolean).join('. '),
+          severity: failed.length ? (ok ? 'warning' : 'error') : noCode.length ? 'warning' : 'success',
+          message: [
+            done,
+            ...(noCode.length ? [`No store code in file name: ${noCode.join(', ')}`] : []),
+            ...(failed.length ? [`Failed: ${failed.join(' · ')}`] : []),
+          ]
+            .filter(Boolean)
+            .join('. '),
           days: dayList,
         });
       }
@@ -272,6 +292,39 @@ export default function AppLayout() {
                     </Button>
                   </span>
                 </Tooltip>
+              </>
+            )}
+
+            {me?.superAdmin && (
+              <>
+                <Tooltip title="Download plotted images (photo + values) as ZIP">
+                  <Button
+                    onClick={() => setPlotOpen(true)}
+                    size="small"
+                    startIcon={<PlotIcon sx={{ fontSize: '16px !important' }} />}
+                    aria-label="Download plotted images"
+                    sx={{
+                      px: 1.5,
+                      py: 0.6,
+                      minHeight: 0,
+                      minWidth: 0,
+                      borderRadius: '20px',
+                      fontSize: 13,
+                      fontWeight: 700,
+                      color: colors.brandDark,
+                      bgcolor: colors.paper,
+                      border: `1.5px solid ${colors.border}`,
+                      '& .MuiButton-startIcon': { mr: { xs: 0, sm: 0.5 } },
+                      '&:hover': { bgcolor: colors.brandSoft, border: `1.5px solid ${colors.primary}` },
+                      transition: 'all .18s',
+                    }}
+                  >
+                    <Box component="span" sx={{ display: { xs: 'none', sm: 'inline' } }}>
+                      Plotted images
+                    </Box>
+                  </Button>
+                </Tooltip>
+                <PlottedImagesDialog open={plotOpen} onClose={() => setPlotOpen(false)} />
               </>
             )}
 

@@ -10,6 +10,7 @@ import authRouter from './routes/auth.js';
 import documentsRouter from './routes/documents.js';
 import healthRouter from './routes/health.js';
 import liveRouter from './routes/live.js';
+import plotsRouter from './routes/plots.js';
 import uploadRouter from './routes/upload.js';
 import { closeAll as closeLive } from './services/live.js';
 import { sasConfigured } from './services/sas.js';
@@ -34,6 +35,7 @@ base.use('/api/auth', authRouter);
 base.use('/api/documents', documentsRouter);
 base.use('/api/admin', adminRouter);
 base.use('/api/live', liveRouter);
+base.use('/api/plots', plotsRouter);
 base.use('/api/upload_client_revalidate_data', uploadRouter);
 
 // Single-image deploy: serve the built frontend (set STATIC_DIR, e.g. in Docker) with SPA fallback.
@@ -58,6 +60,8 @@ app.use((err, req, res, next) => {
     message: status >= 500 ? 'Internal server error' : err.message || 'Request failed',
     ...(err.details && { errors: err.details }),
     ...(status < 500 && typeof err.code === 'string' && { code: err.code }),
+    // Sign-in limits: tries left / lock countdown (login page).
+    ...(status < 500 && err.login && { login: err.login }),
   });
 });
 

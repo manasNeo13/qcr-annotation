@@ -33,6 +33,7 @@ import type {
   UploadResult,
   ApproveSource,
   AccuracyReport,
+  AccuracyView,
 } from '../types';
 import { request, uploadRequest, USE_MOCK } from './client';
 import { mockApi } from './mock';
@@ -93,9 +94,10 @@ const real = {
   },
 
   /** Model / GRN vs approved values (approved captures in range). */
-  getAccuracy: (f: StatsFilter) => {
+  getAccuracy: (f: StatsFilter, view: AccuracyView = 'edited') => {
     const qs = new URLSearchParams();
     for (const [k, v] of Object.entries(f)) if (v) qs.set(k, v);
+    if (view === 'all') qs.set('view', 'all');
     return request<AccuracyReport>(`/documents/accuracy?${qs}`);
   },
 

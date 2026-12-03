@@ -84,7 +84,7 @@ export const memoryRepo = {
         const steps = env.LOGIN_LOCK_STEPS_MS;
         u.lockedUntil = new Date(now + steps[Math.min(u.failedLoginCount - env.LOGIN_MAX_ATTEMPTS, steps.length - 1)]);
       }
-      return { lockedUntil: u.lockedUntil && u.lockedUntil > now ? u.lockedUntil : null };
+      return { lockedUntil: u.lockedUntil && u.lockedUntil > now ? u.lockedUntil : null, count: u.failedLoginCount };
     },
     async logAuthEvent() {}, // demo mode: no audit log
     async clearFailedLogins(userId) {
@@ -169,8 +169,8 @@ export const memoryRepo = {
     },
 
     /** Accuracy page: demo data has no approvals → empty report. */
-    async accuracy() {
-      return computeAccuracy([], { total: 0 });
+    async accuracy({ view } = {}) {
+      return { ...computeAccuracy([], { total: 0 }), view: view === 'all' ? 'all' : 'edited', autoSkipped: 0, autoIncluded: 0 };
     },
 
     /** Stats drill-down list (see lib/editStats editedPage). */
@@ -180,6 +180,22 @@ export const memoryRepo = {
 
     async editedIds(f) {
       return editedPage(capturedIn(f).map(toDto), { ...f, pageSize: Infinity }).items.map((d) => d.id);
+    },
+
+    /** Plotted images demo: no GRN / store codes here → everything in the no-store folder. */
+    async plotRows({ from, to, grnUpdated, grnEdited }) {
+      if (grnUpdated || grnEdited) return [];
+      return capturedIn({ from, to })
+        .map(toDto)
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+        .map((d) => {
+          const captured = d.history?.[0]?.metadata ?? d.metadata;
+          const changed = d.history?.length > 0;
+          return {
+            id: d.id, requestId: null, storeCode: null, capturedAt: d.createdAt, photo: d.imageRef || null,
+            grnEdited: false, captured, grn: null, sdk: null, dash: changed ? d.metadata : null, beforeDash: captured,
+          };
+        });
     },
 
     async get(id) {

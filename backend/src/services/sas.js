@@ -40,3 +40,42 @@ export function signBlobUrl(ref) {
 }
 
 export const sasConfigured = configured;
+
+// ── Stream frames ─────────────────────────────────────────────────────────
+const frameCache = new Map(); // folder → { at, names } (frames never change after capture)
+const FRAME_TTL_MS = 30 * 60_000;
+const MAX_FRAMES = 100; // more → every 2nd / 3rd … frame, same clip length
+const MAX_LISTED = 5000; // safety stop for a wrong folder
+const frameNo = (name) => Number(/(\d+)[^/]*$/.exec(name)?.[1] ?? Number.MAX_SAFE_INTEGER);
+
+/**
+ * Stream folder (".../frames/") → signed frame URLs, sorted by frame number ("00003_gate_pass.jpg" → 3), max 100.
+ * [] when Azure not configured, folder on another host, or empty.
+ */
+export async function signedFrames(folderRef) {
+  if (!cred || !folderRef) return [];
+  const { container, blobName } = resolve(String(folderRef).split('?')[0]);
+  if (!container || !blobName) return [];
+  const prefix = blobName.endsWith('/') ? blobName : `${blobName}/`;
+  const key = `${container}/${prefix}`;
+  let hit = frameCache.get(key);
+  if (!hit || Date.now() - hit.at > FRAME_TTL_MS) {
+    const { BlobServiceClient } = await import('@azure/storage-blob');
+    const client = new BlobServiceClient(host, cred).getContainerClient(container);
+    const names = [];
+    for await (const b of client.listBlobsFlat({ prefix })) {
+      if (/\.(jpe?g|png|webp)$/i.test(b.name)) names.push(b.name);
+      if (names.length >= MAX_LISTED) break;
+    }
+    names.sort((a, b) => frameNo(a) - frameNo(b) || a.localeCompare(b));
+    // Too many → spread picks evenly over the whole clip (first and last kept).
+    const picked =
+      names.length <= MAX_FRAMES
+        ? names
+        : Array.from({ length: MAX_FRAMES }, (_, i) => names[Math.round((i * (names.length - 1)) / (MAX_FRAMES - 1))]);
+    hit = { at: Date.now(), names: picked };
+    if (frameCache.size > 2000) frameCache.clear();
+    frameCache.set(key, hit);
+  }
+  return hit.names.map((n) => signBlobUrl(`${host}/${container}/${n.split('/').map(encodeURIComponent).join('/')}`));
+}

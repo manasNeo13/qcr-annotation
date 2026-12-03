@@ -9,6 +9,8 @@ export interface UploadResult {
   autoApproved?: number;
   /** Capture day (IST, YYYY-MM-DD or 'unknown') → captures that got GRN data. */
   byDay?: { date: string; count: number }[];
+  /** Store code read from the file name (e.g. SP9K); null when none found. */
+  storeCode?: string | null;
 }
 
 export type DocStatus = 'ok' | 'near_expiry' | 'expired';
@@ -62,6 +64,8 @@ export interface DocumentItem {
   modelData?: DocMetadata;
   /** Whole-capture approval (new scans). null = not approved yet. */
   approval?: Approval | null;
+  /** Stream pipeline captures (detail only): signed frames in order → played as a short video. */
+  stream?: { frames: string[] };
 }
 
 /** metadata = values as shown; grn = GRN values written into the capture. */
@@ -434,10 +438,17 @@ export interface AccRow {
   at: string | null;
   fields: Record<AccField, { truth: string; edited: boolean; winner: AccWinner; model: AccResult; grn: AccResult; vals: AccVals }>;
 }
+/** edited = GRN-edited captures only; all = every GRN-uploaded capture (auto approved included). */
+export type AccuracyView = 'edited' | 'all';
 export interface AccuracyReport {
+  view?: AccuracyView;
+  /** view=all: auto-approved captures counted in. */
+  autoIncluded?: number;
   approved: number;
   /** Captures in range with a result (approvable). */
   total: number;
+  /** Auto approved, not GRN-edited → not scored (scan = GRN on all fields). */
+  autoSkipped?: number;
   /** Keys: ALL, EDITED, NOT_EDITED, client:<key>. */
   groups: Record<string, AccGroup>;
   order: string[];

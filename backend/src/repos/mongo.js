@@ -218,6 +218,9 @@ const dmyDate = (x) => ({
   },
 });
 const IS_SCAN = { $ne: [{ $ifNull: ['$scanId', null] }, null] };
+/** Text → number (null if not a number). Text → trimmed upper case ('' if missing). */
+const toNum = (x) => ({ $convert: { input: x, to: 'double', onError: null, onNull: null } });
+const normText = (x) => ({ $toUpper: { $trim: { input: { $ifNull: [{ $toString: x }, ''] } } } });
 
 /** Editor name for edits made outside this dashboard (root ≠ predicted, no edited_by). */
 export const STORE_USER = SDK_EDITOR;
@@ -314,8 +317,9 @@ function rowStages(envIds, { from, to } = {}) {
     // New scans → their session_results doc (indexed metadata_id). Old rows have scanId null → no match.
     { $lookup: { from: 'session_results', localField: 'scanId', foreignField: 'metadata_id', as: 'sr' } },
     { $addFields: { sr: { $arrayElemAt: ['$sr', 0] } } },
-    // Current = predicted with edited_values on top (latest edit wins).
-    { $addFields: { cur: { $mergeObjects: [{ $ifNull: ['$sr.predicted', {}] }, { $ifNull: ['$sr.edited_values', {}] }] } } },
+    // sdk = predicted + SDK edits (edited_values). cur = sdk + dashboard edits (dashboard wins).
+    { $addFields: { sdk: { $mergeObjects: [{ $ifNull: ['$sr.predicted', {}] }, { $ifNull: ['$sr.edited_values', {}] }] } } },
+    { $addFields: { cur: { $mergeObjects: ['$sdk', { $ifNull: ['$sr.dashboard_edited_values', {}] }] } } },
     {
       $project: {
         ts: 1, img: 1, version: 1, history: 1, images: 1, assignee: 1, scanId: 1,
@@ -334,8 +338,31 @@ function rowStages(envIds, { from, to } = {}) {
         pMfg: { $cond: [IS_SCAN, dmyDate(textOrNull('$sr.predicted.mfd')), toDate(firstNonNull('$pMfgs'))] },
         pExp: { $cond: [IS_SCAN, dmyDate(textOrNull('$sr.predicted.exp')), toDate(firstNonNull('$pExps'))] },
         pBatch: { $cond: [IS_SCAN, textOrNull('$sr.predicted.batch'), firstNonNull('$pBatches')] },
+        // Values after SDK edits only (before dashboard edits).
+        sMrp: { $cond: [IS_SCAN, textOrNull('$sdk.mrp'), null] },
+        sMfg: { $cond: [IS_SCAN, dmyDate(textOrNull('$sdk.mfd')), null] },
+        sExp: { $cond: [IS_SCAN, dmyDate(textOrNull('$sdk.exp')), null] },
+        sBatch: { $cond: [IS_SCAN, textOrNull('$sdk.batch'), null] },
+        // edited_values holds SDK edits only when the dashboard never wrote there
+        // (old dashboard saves went into edited_values + edited_by → left out).
+        sdkOwn: {
+          $or: [
+            { $eq: [{ $ifNull: ['$sr.edited_by', null] }, null] },
+            { $eq: [{ $type: '$sr.dashboard_edited_values' }, 'object'] },
+          ],
+        },
+        dashEdited: { $eq: [{ $type: '$sr.dashboard_edited_values' }, 'object'] },
+        grnUpdated: { $eq: [{ $type: '$sr.grn.submitted_data' }, 'object'] },
+        autoApproved: {
+          $and: [
+            { $eq: ['$sr.approval.source', 'auto'] },
+            { $or: [{ $eq: ['$sr.metadata_status', true] }, { $eq: ['$sr.grn_status', true] }] },
+          ],
+        },
         grnEdited: { $ifNull: ['$sr.grn.edited', false] },
         grnRaw: { $ifNull: ['$sr.grn', null] },
+        // Stream pipeline: folder of frames (…/frames/) → played as a short video on the capture page.
+        streamUrl: { $ifNull: ['$sr.streaming_url', null] },
         approvalRaw: { $ifNull: ['$sr.approval', null] },
         metaStatus: { $eq: ['$sr.metadata_status', true] },
         grnStatus: { $eq: ['$sr.grn_status', true] },
@@ -344,6 +371,21 @@ function rowStages(envIds, { from, to } = {}) {
     },
     {
       $addFields: {
+        // SDK changed a value (by meaning: "109.00" → "109.0" is not a change).
+        sdkEdited: {
+          $and: [
+            '$scan',
+            '$sdkOwn',
+            {
+              $or: [
+                { $ne: [toNum('$sMrp'), toNum('$pMrp')] },
+                { $ne: [normText('$sBatch'), normText('$pBatch')] },
+                { $ne: ['$sMfg', '$pMfg'] },
+                { $ne: ['$sExp', '$pExp'] },
+              ],
+            },
+          ],
+        },
         status: {
           $switch: {
             branches: [
@@ -368,8 +410,18 @@ function rowStages(envIds, { from, to } = {}) {
   ];
 }
 
+/** Hidden search words (not shown in UI): typed in search → filter instead of text match. */
+const HIDDEN_SEARCH = {
+  grnupdated: 'grnUpdated',
+  sdkedited: 'sdkEdited',
+  autoapprove: 'autoApproved',
+  autoapproved: 'autoApproved',
+};
+
 function searchStage(q) {
   if (!q) return [];
+  const hidden = HIDDEN_SEARCH[q.toLowerCase().replace(/[\s_-]+/g, '')];
+  if (hidden) return [{ $match: { [hidden]: true } }];
   const re = new RegExp(escapeRe(q), 'i');
   return [{ $match: { $or: [{ batch: re }, { ean: re }, { _id: re }] } }];
 }
@@ -502,11 +554,20 @@ function toDto(r, names) {
     createdAt: ts,
     updatedAt: iso(r.editedAt)?.toISOString() ?? ts,
     updatedBy: editedBy ?? undefined,
-    history: Array.isArray(r.history) ? r.history : [],
+    // Scan with SDK edit + dashboard edit → show both steps: model → SDK → dashboard (current).
+    history:
+      r.scan && r.sdkEdited && r.dashEdited
+        ? [
+            { version: 0, metadata: metaOf({ mrp: r.pMrp, mfg: r.pMfg, exp: r.pExp, batch: r.pBatch }), editedBy: 'system', editedAt: ts },
+            { version: 1, metadata: metaOf({ mrp: r.sMrp, mfg: r.sMfg, exp: r.sExp, batch: r.sBatch }), editedBy: STORE_USER, editedAt: ts },
+          ]
+        : Array.isArray(r.history) ? r.history : [],
     // Split team owner (name); old / unassigned captures → null.
     assignedTo: r.assignee != null ? (names?.get(String(r.assignee)) ?? String(r.assignee)) : null,
     // New scans only: every best photo + fields it shows; noResult = no session_results yet (not editable).
     ...(images ? { images, noResult: !!r.noResult } : {}),
+    // Frames folder (signed + listed only on the detail route).
+    ...(r.scan && r.streamUrl ? { streamRef: String(r.streamUrl) } : {}),
     // Model = what our model read (predicted), before any edit.
     ...(r.scan && !r.noResult ? { modelData: metaOf({ mrp: r.pMrp, mfg: r.pMfg, exp: r.pExp, batch: r.pBatch }) } : {}),
     approval: (() => {
@@ -594,14 +655,15 @@ const mrpText = (n, sample) => {
 
 /**
  * Dashboard edit of a new scan → session_results only (metadata untouched).
- * Fields changed vs what is shown now go into edited_values in the scan's own text style;
- * other edited_values (e.g. SDK edits) stay. edited = true, edited_by = user id, updated_at = now.
+ * Fields changed vs what is shown now go into dashboard_edited_values in the scan's own text style.
+ * edited_values stays SDK-only (never written here). Shown = predicted + SDK edits + dashboard edits (dashboard wins).
+ * edited = true, edited_by = user id, updated_at = now.
  */
 async function updateScan(id, latest, cur, metadata, user) {
   const sr = await col('session_results').findOne({ metadata_id: latest._id });
   if (!sr) throw new HttpError(409, "No result saved for this scan yet — it can't be edited");
   const pred = sr.predicted ?? {};
-  const shown = { ...pred, ...(sr.edited_values ?? {}) };
+  const shown = { ...pred, ...(sr.edited_values ?? {}), ...(sr.dashboard_edited_values ?? {}) };
   const sample = [pred.mfd, pred.exp, shown.mfd, shown.exp].map((v) => String(v ?? '')).find((v) => DMY_SEP.test(v)) ?? '';
   const sep = sample.match(DMY_SEP)?.[1] ?? '-';
   const text = {
@@ -613,11 +675,11 @@ async function updateScan(id, latest, cur, metadata, user) {
   };
   const changed = diffFields(cur.metadata, metadata);
   if (!changed.length) return cur;
-  const editedValues = { ...(sr.edited_values ?? {}) };
-  for (const k of changed) editedValues[SCAN_KEY[k]] = text[SCAN_KEY[k]];
+  const dashValues = { ...(sr.dashboard_edited_values ?? {}) };
+  for (const k of changed) dashValues[SCAN_KEY[k]] = text[SCAN_KEY[k]];
   const res = await col('session_results').updateOne(
     { _id: sr._id, updated_at: sr.updated_at ?? null }, // optimistic lock
-    { $set: { edited_values: editedValues, edited: true, edited_by: user.id, updated_at: new Date() } },
+    { $set: { dashboard_edited_values: dashValues, edited: true, edited_by: user.id, updated_at: new Date() } },
   );
   if (!res.matchedCount) throw new HttpError(409, 'Capture changed meanwhile — reload and retry');
   return getRow(id);
@@ -918,7 +980,7 @@ export const mongoRepo = {
           .toArray(),
         // New scans are edited in session_results (SDK /update_data + this dashboard).
         col('session_results')
-          .find(since, { projection: { env_id: 1, predicted: 1, edited_values: 1, edited_by: 1, updated_at: 1 } })
+          .find(since, { projection: { env_id: 1, predicted: 1, edited_values: 1, dashboard_edited_values: 1, edited_by: 1, updated_at: 1 } })
           .sort({ _id: -1 })
           .limit(limit)
           .toArray(),
@@ -932,7 +994,7 @@ export const mongoRepo = {
         ...results.map((d) => ({
           id: String(d._id),
           env: d.env_id ?? null,
-          hash: JSON.stringify([d.predicted, d.edited_values, d.edited_by, d.updated_at]),
+          hash: JSON.stringify([d.predicted, d.edited_values, d.dashboard_edited_values, d.edited_by, d.updated_at]),
         })),
       ]
         .sort((a, b) => b.id.localeCompare(a.id))
@@ -986,7 +1048,7 @@ export const mongoRepo = {
     /**
      * Wrong password → count it (atomic, safe under parallel guesses). Count restarts when the last failure is
      * older than the window. Reaching the limit sets locked_until, longer for each further failure
-     * (env.LOGIN_LOCK_STEPS_MS). Returns { lockedUntil: Date|null }.
+     * (env.LOGIN_LOCK_STEPS_MS). Returns { lockedUntil: Date|null, count }.
      */
     async recordFailedLogin(userId) {
       const now = new Date();
@@ -1029,10 +1091,10 @@ export const mongoRepo = {
             },
           },
         ],
-        { returnDocument: 'after', projection: { locked_until: 1 } },
+        { returnDocument: 'after', projection: { locked_until: 1, failed_login_count: 1 } },
       );
       const until = u?.locked_until;
-      return { lockedUntil: until instanceof Date && until > now ? until : null };
+      return { lockedUntil: until instanceof Date && until > now ? until : null, count: Number(u?.failed_login_count) || 0 };
     },
 
     /**
@@ -1222,19 +1284,87 @@ export const mongoRepo = {
     },
 
     /** Accuracy page: approved new scans in [from, to] → Model / GRN vs approved values (lib/accuracy.js). */
-    async accuracy({ from, to, client }, user) {
+    async accuracy({ from, to, client, view = 'edited' }, user) {
+      const all = view === 'all';
       const envIds = await scopedEnvIds(user.id, { client });
-      if (!envIds.length) return computeAccuracy([], { total: 0 });
+      if (!envIds.length) return { ...computeAccuracy([], { total: 0 }), view: all ? 'all' : 'edited', autoSkipped: 0, autoIncluded: 0 };
       const [rows, s] = await Promise.all([
         col('metadata').aggregate(rowStages(envIds, { from, to }), { allowDiskUse: true }).toArray(),
         scope(user.id),
       ]);
-      // GRN-edited captures only (user decision 2026-11-28).
-      const pool = rows.filter((r) => r.scan && !r.noResult && r.grnEdited);
+      // edited = GRN-edited captures only (2026-11-28). all = every GRN-uploaded capture, auto approved included (2026-12-03).
+      const pool = rows.filter((r) => r.scan && !r.noResult && (all ? r.grnUpdated : r.grnEdited));
       const approved = pool.filter(isApprovedRow);
       const names = approved.length ? await userNames() : null;
       const clientOf = new Map(s.rows.map((x) => [x.env, x.client]));
-      return computeAccuracy(approved.map((r) => accuracyItem(r, clientOf.get(r._id) ?? '', names)), { total: pool.length });
+      // Auto approved, operator changed nothing → scan = GRN on all fields, nothing to score; count only.
+      const autoSkipped = all ? 0 : rows.filter((r) => r.scan && !r.noResult && !r.grnEdited && r.autoApproved && isApprovedRow(r)).length;
+      const autoIncluded = all ? approved.filter((r) => r.autoApproved).length : 0;
+      return {
+        ...computeAccuracy(approved.map((r) => accuracyItem(r, clientOf.get(r._id) ?? '', names)), { total: pool.length }),
+        view: all ? 'all' : 'edited',
+        autoSkipped,
+        autoIncluded,
+      };
+    },
+
+    /**
+     * Plotted images: scoped captures in range (+ GRN uploaded / GRN edited), oldest first.
+     * Values per source in DTO metadata shape; sdk / dash null when that side never changed a value.
+     */
+    async plotRows({ from, to, client, grnUpdated, grnEdited }, user) {
+      const head = await filteredRows({ from, to, client, grnEdited }, user);
+      if (!head) return [];
+      const rows = await col('metadata')
+        .aggregate(
+          [
+            ...head,
+            ...(grnUpdated ? [{ $match: { grnUpdated: true } }] : []),
+            { $sort: { ts: 1, _id: 1 } },
+            {
+              $project: {
+                ts: 1, img: 1, images: 1, scanId: 1, scan: 1, sdkEdited: 1, dashEdited: 1, grnEdited: 1, grnRaw: 1,
+                mrp: 1, mfg: 1, exp: 1, batch: 1, pMrp: 1, pMfg: 1, pExp: 1, pBatch: 1, sMrp: 1, sMfg: 1, sExp: 1, sBatch: 1,
+              },
+            },
+          ],
+          { allowDiskUse: true },
+        )
+        .toArray();
+
+      // request_id (metadata) + store_code (session_results) of each scan, in chunks.
+      const scanIds = rows.map((r) => r.scanId).filter(Boolean);
+      const reqOf = new Map();
+      const storeOf = new Map();
+      for (let i = 0; i < scanIds.length; i += 1000) {
+        const ids = scanIds.slice(i, i + 1000);
+        const [metas, srs] = await Promise.all([
+          col('metadata').find({ _id: { $in: ids } }, { projection: { request_id: 1 } }).toArray(),
+          col('session_results').find({ metadata_id: { $in: ids } }, { projection: { metadata_id: 1, store_code: 1 } }).toArray(),
+        ]);
+        for (const m of metas) if (m.request_id != null) reqOf.set(String(m._id), String(m.request_id));
+        for (const s of srs) if (s.store_code) storeOf.set(String(s.metadata_id), String(s.store_code));
+      }
+
+      return rows.map((r) => {
+        const captured = metaOf({ mrp: r.pMrp, mfg: r.pMfg, exp: r.pExp, batch: r.pBatch });
+        const sdk = r.scan ? metaOf({ mrp: r.sMrp, mfg: r.sMfg, exp: r.sExp, batch: r.sBatch }) : captured;
+        const photo = r.scan ? imagesOf(r.images)[0]?.url : r.img;
+        return {
+          id: String(r._id),
+          requestId: (r.scanId && reqOf.get(String(r.scanId))) || null,
+          storeCode: (r.scanId && storeOf.get(String(r.scanId))) || null,
+          capturedAt: iso(r.ts)?.toISOString() ?? null,
+          photo: photo || null,
+          grnEdited: !!r.grnEdited,
+          captured,
+          grn: grnMeta(r.grnRaw),
+          sdk: r.sdkEdited ? sdk : null,
+          dash: r.dashEdited ? metaOf(r) : null,
+          // What the dashboard edit changed from (SDK result) → only differing fields shown as edited.
+          beforeDash: sdk,
+        };
+      });
     },
 
     /** Stats drill-down list: scoped captures in range + search, filtered by edit rules in JS. */
@@ -1344,7 +1474,7 @@ export const mongoRepo = {
      * For each request_id finds the latest metadata doc (latest recapture), then updates
      * the matching session_results doc under a `grn` sub-key. Idempotent on re-upload.
      */
-    async upsertGrnData(records) {
+    async upsertGrnData(records, { storeCode = null } = {}) {
       if (!records.length) return { inserted: 0, updated: 0, skipped: 0 };
 
       const requestIds = records.map((r) => r.request_id);
@@ -1383,7 +1513,8 @@ export const mongoRepo = {
         ops.push({
           updateOne: {
             filter: { metadata_id: metadataId },
-            update: { $set: { grn: { ...grnFields, uploaded_at: now } } },
+            // store_code from the file name; never cleared when a later file has none.
+            update: { $set: { grn: { ...grnFields, uploaded_at: now }, ...(storeCode ? { store_code: storeCode } : {}) } },
           },
         });
       }

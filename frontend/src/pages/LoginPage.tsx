@@ -1,10 +1,10 @@
 import { zodResolver } from '@hookform/resolvers/zod';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { Navigate, useLocation, useNavigate } from 'react-router-dom';
 import VisibilityIcon from '@mui/icons-material/VisibilityOutlined';
 import VisibilityOffIcon from '@mui/icons-material/VisibilityOffOutlined';
-import { USE_MOCK } from '../api/client';
+import { ApiError, USE_MOCK, type LoginLimit } from '../api/client';
 import { useAuth } from '../auth/AuthContext';
 import { loginSchema, type LoginFormValues } from '../utils/validation';
 import '../styles/auth.css';
@@ -22,6 +22,26 @@ export default function LoginPage() {
   const from = (location.state as { from?: { pathname: string } } | null)?.from?.pathname || '/documents';
   const [showPw, setShowPw] = useState(false);
   const [serverError, setServerError] = useState<string | null>(null);
+  const [limit, setLimit] = useState<LoginLimit | null>(null); // tries left (wrong password)
+  const [lockEnd, setLockEnd] = useState<number | null>(null); // ms time the lock ends
+  const [nextLock, setNextLock] = useState<string | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+  const lockLeft = lockEnd ? Math.max(0, Math.ceil((lockEnd - now) / 1000)) : 0;
+  const locked = lockLeft > 0;
+
+  // Tick the countdown; clear the lock message when it ends.
+  useEffect(() => {
+    if (!lockEnd) return;
+    const t = setInterval(() => {
+      const n = Date.now();
+      setNow(n);
+      if (n >= lockEnd) {
+        setLockEnd(null);
+        setServerError(null);
+      }
+    }, 1000);
+    return () => clearInterval(t);
+  }, [lockEnd]);
 
   const {
     register,
@@ -35,14 +55,28 @@ export default function LoginPage() {
   if (isAuthenticated) return <Navigate to={from} replace />;
 
   const onSubmit = async (v: LoginFormValues) => {
+    if (locked) return;
     setServerError(null);
+    setLimit(null);
     try {
       await login(v.email, v.password);
       navigate(from, { replace: true });
     } catch (e) {
-      setServerError(e instanceof Error ? e.message : 'Login failed');
+      const login = e instanceof ApiError ? e.login : undefined;
+      if (e instanceof ApiError && e.code === 'ACCOUNT_LOCKED' && login?.retryAfter) {
+        setNow(Date.now());
+        setLockEnd(Date.now() + login.retryAfter * 1000);
+        setNextLock(login.nextLock ?? null);
+        setServerError('Too many wrong passwords. Sign-in is locked for a short time.');
+      } else if (e instanceof ApiError && e.code === 'WRONG_PASSWORD' && login) {
+        setLimit(login);
+        setServerError('Wrong email or password.');
+      } else {
+        setServerError(e instanceof Error ? e.message : 'Login failed');
+      }
     }
   };
+  const clock = `${Math.floor(lockLeft / 60)}:${String(lockLeft % 60).padStart(2, '0')}`;
 
   return (
     <div className="nq">
@@ -53,7 +87,23 @@ export default function LoginPage() {
           <h2>Sign in</h2>
           <p className="nq-sub">Use your NeoQCR account to continue.</p>
 
-          {serverError && <div className="nq-alert" role="alert">{serverError}</div>}
+          {serverError && (
+            <div className="nq-alert" role="alert">
+              {serverError}
+              {locked && (
+                <div className="nq-alert-sub">
+                  Try again in <b>{clock}</b>, or contact admin.
+                  {nextLock && <> Another wrong password after that locks it for {nextLock}.</>}
+                </div>
+              )}
+              {!locked && limit?.attemptsLeft != null && (
+                <div className="nq-alert-sub">
+                  You used 1 of your tries. <b>{limit.attemptsLeft} {limit.attemptsLeft === 1 ? 'try' : 'tries'} left</b>
+                  {limit.lockFor ? <> before sign-in is locked for {limit.lockFor}.</> : '.'}
+                </div>
+              )}
+            </div>
+          )}
 
           <form onSubmit={handleSubmit(onSubmit)} noValidate>
             <div className="nq-field">
@@ -94,8 +144,8 @@ export default function LoginPage() {
               {errors.password && <span id="pw-err" className="nq-ferr">{errors.password.message}</span>}
             </div>
 
-            <button type="submit" className="nq-btn nq-btn-primary nq-btn-block" disabled={isSubmitting}>
-              {isSubmitting ? <span className="nq-spin" aria-label="Signing in" /> : 'Sign in'}
+            <button type="submit" className="nq-btn nq-btn-primary nq-btn-block" disabled={isSubmitting || locked}>
+              {isSubmitting ? <span className="nq-spin" aria-label="Signing in" /> : locked ? `Locked · ${clock}` : 'Sign in'}
             </button>
           </form>
 
