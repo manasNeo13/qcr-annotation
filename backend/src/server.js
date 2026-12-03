@@ -1,5 +1,6 @@
 import cors from 'cors';
 import { RENEW_HEADER } from './middleware/auth.js';
+import { apiLimiter, loginLimiter } from './middleware/rateLimit.js';
 import adminRouter from './routes/admin.js';
 import alertsRouter from './routes/alerts.js';
 import express from 'express';
@@ -30,7 +31,9 @@ base.use('/api', (req, res, next) => {
   res.set('Cache-Control', 'no-store');
   next();
 });
+base.use('/api', apiLimiter);
 base.use('/api/health', healthRouter);
+base.use('/api/auth/login', loginLimiter);
 base.use('/api/auth', authRouter);
 base.use('/api/documents', documentsRouter);
 base.use('/api/admin', adminRouter);
