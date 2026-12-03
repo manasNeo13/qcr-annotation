@@ -436,6 +436,12 @@ const imagesOf = (list) =>
     .filter((i) => i && typeof i.url === 'string' && i.url)
     .map((i) => ({ url: i.url, fields: Array.isArray(i.fields) ? i.fields.map(String) : [] }));
 
+let auditIndexReady = false;
+
+/** User doc by the id findForLogin returned (`id`, or `_id` for the legacy doc without one). */
+const userFilter = (userId) =>
+  ObjectId.isValid(userId) && String(new ObjectId(userId)) === userId ? { $or: [{ id: userId }, { _id: new ObjectId(userId) }] } : { id: userId };
+
 /** users.id → display name (scan edited_by holds the user id). Cached 1 min. */
 let namesCache = null;
 async function userNames() {
@@ -957,7 +963,7 @@ export const mongoRepo = {
     async findForLogin(email) {
       const found = await col('users')
         .find({ email: new RegExp(`^${escapeRe(email)}$`, 'i'), password: { $exists: true } })
-        .project({ id: 1, name: 1, email: 1, password: 1, status: 1, role: 1, must_change_password: 1 })
+        .project({ id: 1, name: 1, email: 1, password: 1, status: 1, role: 1, must_change_password: 1, failed_login_count: 1, locked_until: 1 })
         .limit(2)
         .toArray();
       if (found.length > 1) throw new HttpError(409, 'Multiple accounts use this email — contact admin');
@@ -971,7 +977,81 @@ export const mongoRepo = {
         active: u.status !== false,
         passwordHash: String(u.password ?? ''),
         mustChangePassword: u.must_change_password === true,
+        // Lockout fields are optional (old docs / main app never set them) → missing = clean.
+        failedLoginCount: Number(u.failed_login_count) || 0,
+        lockedUntil: u.locked_until instanceof Date ? u.locked_until : null,
       };
+    },
+
+    /**
+     * Wrong password → count it (atomic, safe under parallel guesses). Count restarts when the last failure is
+     * older than the window. Reaching the limit sets locked_until, longer for each further failure
+     * (env.LOGIN_LOCK_STEPS_MS). Returns { lockedUntil: Date|null }.
+     */
+    async recordFailedLogin(userId) {
+      const now = new Date();
+      const windowStart = new Date(now.getTime() - env.LOGIN_WINDOW_MS);
+      const u = await col('users').findOneAndUpdate(
+        userFilter(userId),
+        [
+          {
+            $set: {
+              failed_login_count: {
+                $cond: [
+                  { $gt: [{ $ifNull: ['$last_failed_login_at', null] }, windowStart] },
+                  { $add: [{ $ifNull: ['$failed_login_count', 0] }, 1] },
+                  1,
+                ],
+              },
+              last_failed_login_at: now,
+            },
+          },
+          {
+            $set: {
+              locked_until: {
+                $cond: [
+                  { $gte: ['$failed_login_count', env.LOGIN_MAX_ATTEMPTS] },
+                  // Progressive: step = failures past the limit, capped at the last step.
+                  {
+                    $add: [
+                      now,
+                      {
+                        $arrayElemAt: [
+                          env.LOGIN_LOCK_STEPS_MS,
+                          { $min: [{ $subtract: ['$failed_login_count', env.LOGIN_MAX_ATTEMPTS] }, env.LOGIN_LOCK_STEPS_MS.length - 1] },
+                        ],
+                      },
+                    ],
+                  },
+                  { $ifNull: ['$locked_until', null] },
+                ],
+              },
+            },
+          },
+        ],
+        { returnDocument: 'after', projection: { locked_until: 1 } },
+      );
+      const until = u?.locked_until;
+      return { lockedUntil: until instanceof Date && until > now ? until : null };
+    },
+
+    /**
+     * Sign-in / own-password event → annotation_audit (same shape as admin entries: at, by, action, target, changes).
+     * Kept forever like the rest of the audit log. Never pass passwords here.
+     */
+    async logAuthEvent(entry) {
+      if (!auditIndexReady) {
+        auditIndexReady = true; // try once per process; adding an index never changes existing entries
+        await col('annotation_audit')
+          .createIndex({ at: -1, _id: -1 })
+          .catch((e) => console.warn(`[audit] index: ${e.message}`));
+      }
+      await col('annotation_audit').insertOne({ at: new Date(), ...entry });
+    },
+
+    /** Successful sign-in → reset the counter (only called when there was something to clear). */
+    async clearFailedLogins(userId) {
+      await col('users').updateOne(userFilter(userId), { $unset: { failed_login_count: '', last_failed_login_at: '', locked_until: '' } });
     },
 
     /** Stored hash for password change (null = no user / no password). */

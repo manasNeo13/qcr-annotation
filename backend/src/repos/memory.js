@@ -1,4 +1,5 @@
 /** In-memory repo (DATA_SOURCE=memory). Dev only — resets on restart. No store scoping. */
+import { env } from '../config/env.js';
 import { labelImage, seedDocuments, seedUsers } from '../dev/seed.js';
 import { computeEditStats, editedPage } from '../lib/editStats.js';
 import { computeAccuracy } from '../lib/accuracy.js';
@@ -68,7 +69,30 @@ export const memoryRepo = {
   users: {
     async findForLogin(email) {
       const u = users.find((x) => x.email.toLowerCase() === email.toLowerCase());
-      return u ? { ...u, role: 'NHQ', active: true, mustChangePassword: false } : null;
+      return u
+        ? { ...u, role: 'NHQ', active: true, mustChangePassword: false, failedLoginCount: u.failedLoginCount ?? 0, lockedUntil: u.lockedUntil ?? null }
+        : null;
+    },
+    async recordFailedLogin(userId) {
+      const u = users.find((x) => x.id === userId);
+      if (!u) return { lockedUntil: null };
+      const now = Date.now();
+      const inWindow = u.lastFailedLoginAt && now - u.lastFailedLoginAt < env.LOGIN_WINDOW_MS;
+      u.failedLoginCount = inWindow ? (u.failedLoginCount ?? 0) + 1 : 1;
+      u.lastFailedLoginAt = now;
+      if (u.failedLoginCount >= env.LOGIN_MAX_ATTEMPTS) {
+        const steps = env.LOGIN_LOCK_STEPS_MS;
+        u.lockedUntil = new Date(now + steps[Math.min(u.failedLoginCount - env.LOGIN_MAX_ATTEMPTS, steps.length - 1)]);
+      }
+      return { lockedUntil: u.lockedUntil && u.lockedUntil > now ? u.lockedUntil : null };
+    },
+    async logAuthEvent() {}, // demo mode: no audit log
+    async clearFailedLogins(userId) {
+      const u = users.find((x) => x.id === userId);
+      if (!u) return;
+      delete u.failedLoginCount;
+      delete u.lastFailedLoginAt;
+      delete u.lockedUntil;
     },
     async passwordHashOf(userId) {
       return users.find((x) => x.id === userId)?.passwordHash ?? null;

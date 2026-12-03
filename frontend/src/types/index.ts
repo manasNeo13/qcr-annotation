@@ -293,6 +293,8 @@ export interface AdminUser {
   hasPassword: boolean;
   /** Temporary password not yet replaced by the user. */
   mustChangePassword: boolean;
+  /** ISO time a sign-in lockout (too many wrong passwords) ends; null = not locked. Optional for older backends. */
+  lockedUntil?: string | null;
   createdAt: string | null;
 }
 
@@ -327,11 +329,14 @@ export interface RoleInfo {
 export interface AuditEntry {
   id: string;
   at: string | null;
-  by: { id: string; name: string };
+  /** Sign-in events: the account signing in; id null = no account for the typed email (name = that email). */
+  by: { id: string | null; name: string };
   action:
-    | 'user.create' | 'user.update' | 'user.delete' | 'user.password'
+    | 'user.create' | 'user.update' | 'user.delete' | 'user.password' | 'user.unlock'
     | 'role.create' | 'role.update' | 'role.delete'
-    | 'split.add' | 'split.remove' | 'split.move' | 'split.divide';
+    | 'split.add' | 'split.remove' | 'split.move' | 'split.divide'
+    | 'login.success' | 'login.failed' | 'login.locked' | 'login.blocked' | 'login.disabled'
+    | 'password.change' | 'password.failed';
   target: { type: 'user' | 'role' | 'split'; id: string; name: string };
   changes: Record<string, { from: unknown; to: unknown }>;
 }

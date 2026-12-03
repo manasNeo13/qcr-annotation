@@ -3,14 +3,15 @@
  *   GET    /admin/users   ?q&role&status&page      → Paged<AdminUser>
  *   POST   /admin/users   AdminUserInput + id      → AdminUser
  *   PATCH  /admin/users/:key  AdminUserInput        → AdminUser
- *   POST   /admin/users/:key/password { password } → AdminUser (temporary password)
+ *   POST   /admin/users/:key/password { password } → AdminUser (temporary password; also unlocks)
+ *   POST   /admin/users/:key/unlock                → AdminUser (clears sign-in lockout)
  *   GET    /admin/stores                            → StoreOption[]
  *   GET    /admin/clients                           → string[]
  *   GET    /admin/roles                             → { permissions, roles }
  *   POST   /admin/roles   { name, permissions }     → RoleInfo
  *   PUT    /admin/roles/:key { permissions }        → RoleInfo   (key '' = "~none")
  *   DELETE /admin/roles/:key                        → { moved } (users → No role)
- *   GET    /admin/audit   ?page                     → Paged<AuditEntry>
+ *   GET    /admin/audit   ?page&kind                → Paged<AuditEntry> (kind: all | changes | logins)
  *   GET    /admin/split                             → SplitOverview
  *   PUT    /admin/split/team { members }            → SplitOverview
  *   POST   /admin/split/divide { fromDay,toDay,dry } → SplitDivideResult (dry = preview)
@@ -29,7 +30,9 @@ export interface UserQuery {
   pageSize: number;
 }
 
-const roleSeg = (key: string) => (key === '' ? '~none' : encodeURIComponent(key));
+export type AuditKind = 'all' | 'changes' | 'logins';
+
+const roleSeg =(key: string) => (key === '' ? '~none' : encodeURIComponent(key));
 const json = (method: string, body: unknown): RequestInit => ({ method, body: JSON.stringify(body) });
 
 export const adminApi = {
@@ -49,6 +52,8 @@ export const adminApi = {
   deleteUser: (key: string) => request<{ deleted: string }>(`/admin/users/${encodeURIComponent(key)}`, { method: 'DELETE' }),
   setTemporaryPassword: (key: string, password: string) =>
     request<AdminUser>(`/admin/users/${encodeURIComponent(key)}/password`, json('POST', { password })),
+  /** Lift a sign-in lockout (too many wrong passwords) before it expires. */
+  unlockUser: (key: string) => request<AdminUser>(`/admin/users/${encodeURIComponent(key)}/unlock`, { method: 'POST' }),
   stores: () => request<StoreOption[]>('/admin/stores'),
   clients: () => request<string[]>('/admin/clients'),
   roles: () => request<{ permissions: Permission[]; roles: RoleInfo[] }>('/admin/roles'),
@@ -62,5 +67,7 @@ export const adminApi = {
     request<SplitOverview & { moved: number }>('/admin/split/move', json('POST', body)),
   divideSplit: (body: { fromDay: string; toDay: string; dry: boolean }) =>
     request<SplitDivideResult>('/admin/split/divide', json('POST', body)),
-  audit: (page: number, pageSize: number) => request<Paged<AuditEntry>>(`/admin/audit?page=${page}&pageSize=${pageSize}`),
+  /** kind: all · changes (admin edits) · logins (sign-in events). */
+  audit: (page: number, pageSize: number, kind: AuditKind = 'all') =>
+    request<Paged<AuditEntry>>(`/admin/audit?page=${page}&pageSize=${pageSize}${kind === 'all' ? '' : `&kind=${kind}`}`),
 };
