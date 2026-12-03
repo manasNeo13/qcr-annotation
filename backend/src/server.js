@@ -2,6 +2,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import { RENEW_HEADER } from './middleware/auth.js';
 import { apiLimiter, loginLimiter } from './middleware/rateLimit.js';
+import { ipAllowlist } from './middleware/ipAllowlist.js';
 import adminRouter from './routes/admin.js';
 import alertsRouter from './routes/alerts.js';
 import express from 'express';
@@ -20,6 +21,10 @@ import { sasConfigured } from './services/sas.js';
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
+
+// ── IP allowlist — checked before every route ─────────────────────────────
+// ALLOWED_IPS env var (comma-separated IPs / CIDR ranges). Absent = allow all.
+app.use(ipAllowlist);
 
 // ── Security headers ──────────────────────────────────────────────────────
 // Azure Blob domain for signed image URLs (empty string = not configured → omitted from CSP).
