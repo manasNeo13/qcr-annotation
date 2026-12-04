@@ -69,7 +69,7 @@ function AnnotationLevel({ ean, batch }: { ean?: string; batch?: string }) {
   const onLiveRefresh = (events: LiveEvent[]) => {
     refreshLists(qc);
     live.flash(
-      events.map((e) => (level === 'docs' ? e.env : (level === 'ean' ? e.ean : e.batch) || NONE_KEY)),
+      events.map((e) => (level === 'docs' ? (e.key ?? e.env) : (level === 'ean' ? e.ean : e.batch) || NONE_KEY)),
     );
   };
   return (

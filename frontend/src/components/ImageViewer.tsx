@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { Box, Dialog, IconButton, Paper, Tooltip, Typography, type SxProps, type Theme } from '@mui/material';
 import ZoomInIcon from '@mui/icons-material/ZoomIn';
 import ZoomOutIcon from '@mui/icons-material/ZoomOut';
@@ -361,6 +362,7 @@ export default function ImageViewer({
   onFullChange,
   fullFooter,
   frameHeight,
+  toolbarTarget,
 }: {
   src: string;
   alt: string;
@@ -370,6 +372,8 @@ export default function ImageViewer({
   fullFooter?: ReactNode;
   /** Override the inline frame height (default fits the detail page). */
   frameHeight?: object;
+  /** Zoom + full screen buttons go here (e.g. the page's own title row) instead of a bar above the photo. */
+  toolbarTarget?: HTMLElement | null;
 }) {
   const frameH = frameHeight ?? { xs: '45vh', md: 'clamp(320px, calc(100dvh - 260px), 720px)' };
   const [zoom, setZoom] = useState(1);
@@ -391,14 +395,20 @@ export default function ImageViewer({
     setFullZoom(1);
   };
 
+  const tools = (
+    <>
+      <Controls zoom={zoom} setZoom={setZoom} />
+      <Tooltip title="Full screen">
+        <IconButton size="small" aria-label="Open full screen" onClick={() => setFull(true)}>
+          <FullscreenIcon />
+        </IconButton>
+      </Tooltip>
+    </>
+  );
+
   if (missing) {
     return (
       <Paper sx={{ overflow: 'hidden' }}>
-        <Box sx={{ px: 2, py: 1.25, borderBottom: `1px solid ${colors.border}` }}>
-          <Typography variant="h5" component="h2">
-            Document image
-          </Typography>
-        </Box>
         <Box
           sx={{
             bgcolor: colors.background,
@@ -420,30 +430,13 @@ export default function ImageViewer({
 
   return (
     <Paper sx={{ overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
-      <Box
-        sx={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: 0.5,
-          px: 2,
-          py: 1,
-          borderBottom: `1px solid ${colors.border}`,
-        }}
-      >
-        <Typography variant="h5" component="h2" sx={{ flex: 1 }}>
-          Document image
-        </Typography>
-        {!broken && (
-          <>
-            <Controls zoom={zoom} setZoom={setZoom} />
-            <Tooltip title="Full screen">
-              <IconButton size="small" aria-label="Open full screen" onClick={() => setFull(true)}>
-                <FullscreenIcon />
-              </IconButton>
-            </Tooltip>
-          </>
-        )}
-      </Box>
+      {toolbarTarget
+        ? !broken && createPortal(tools, toolbarTarget)
+        : !broken && (
+            <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 0.5, px: 2, py: 1, borderBottom: `1px solid ${colors.border}` }}>
+              {tools}
+            </Box>
+          )}
       <Box sx={{ position: 'relative' }}>
       {scan && <PhotoOverlay images={images} index={index} onPick={pick} />}
       {broken ? (

@@ -43,14 +43,15 @@ let runStart = 0; // server ms the current poller run started (events before it 
 let lastCount = null; // metadata doc count at last tick
 let changedAt = 0; // server ms of last detected deletion
 let prints = null; // metadata _id → { env, hash } at last tick
-/** Edited captures: { env, stores, at }. */
+/** Edited captures: { env, key, stores, at }. */
 let updBuffer = [];
 
 /** Called with new events (e.g. clear cached id lists). */
 export const onNewCaptures = (fn) => listeners.add(fn);
 
 const isActive = () => Date.now() - lastPoll < ACTIVE_MS;
-const publicEvent = ({ id, env, ts, ean, batch, at }) => ({ id, env, ts, ean, batch, at });
+// key = row id in lists (request_id, or env_id for old captures) → browsers match rows by it.
+const publicEvent = ({ id, env, key, ts, ean, batch, at }) => ({ id, env, key: key ?? env, ts, ean, batch, at });
 
 function ensureRunning() {
   if (timer) return;
@@ -101,7 +102,7 @@ async function collect() {
 /** ObjectId hex lower bound for a time (ms). */
 const idAt = (ms) => Math.floor(ms / 1000).toString(16).padStart(8, '0') + '0000000000000000';
 
-/** Compare fingerprints with last tick → edited env ids + whether recent docs vanished. */
+/** Compare fingerprints with last tick → edited captures [{ env, key }] + whether recent docs vanished. */
 async function detectEdits() {
   const since = Date.now() - EDIT_WINDOW_MS;
   const list = await repo.live.prints(since, EDIT_LIMIT);
@@ -111,19 +112,19 @@ async function detectEdits() {
   if (!prev) return { edited: [], removed: false };
   // Missing ids count as deleted only inside the range we actually read (limit hit → oldest read id).
   const floor = list.length >= EDIT_LIMIT ? list[list.length - 1].id : idAt(since);
-  const edited = new Set();
+  const edited = new Map(); // env → row key
   let removed = false;
   for (const [id, p] of next) {
     const old = prev.get(id);
-    if (old && old.hash !== p.hash && p.env) edited.add(p.env);
+    if (old && old.hash !== p.hash && p.env) edited.set(p.env, p.key ?? p.env);
   }
   for (const [id, old] of prev) {
     if (!next.has(id) && id > floor) {
       removed = true;
-      if (old.env) edited.add(old.env);
+      if (old.env) edited.set(old.env, old.key ?? old.env);
     }
   }
-  return { edited: [...edited], removed };
+  return { edited: [...edited].map(([env, key]) => ({ env, key })), removed };
 }
 
 async function tick() {
@@ -139,8 +140,8 @@ async function tick() {
     failures = 0;
     if (edited.length) {
       const now = Date.now();
-      const stores = await repo.live.storesOf(edited);
-      const ups = edited.filter((env) => stores.has(env)).map((env) => ({ env, stores: stores.get(env), at: now }));
+      const stores = await repo.live.storesOf(edited.map((e) => e.env));
+      const ups = edited.filter((e) => stores.has(e.env)).map((e) => ({ ...e, stores: stores.get(e.env), at: now }));
       updBuffer = [...updBuffer.filter((u) => now - u.at < BUFFER_MS), ...ups];
       for (const fn of listeners) fn([]); // status/order may change → drop cached id lists
     }
@@ -173,7 +174,7 @@ export async function poll(req, res) {
   const stale = !!since && (since < runStart || Date.now() - since > BUFFER_MS);
   const visible = async (list) => (since && !stale ? await repo.live.visibleTo(req.user, list) : []);
   const events = (await visible(buffer.filter((e) => e.at > since))).map(publicEvent);
-  const updated = [...new Set((await visible(updBuffer.filter((u) => u.at > since))).map((u) => u.env))];
+  const updated = [...new Set((await visible(updBuffer.filter((u) => u.at > since))).map((u) => u.key ?? u.env))];
   if (!since) await repo.live.visibleTo(req.user, []); // 401 if inactive, warms scope cache
   res.set('Cache-Control', 'no-store').json({
     now: Date.now(),

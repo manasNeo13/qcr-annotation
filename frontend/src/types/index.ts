@@ -32,7 +32,12 @@ export interface HistoryEntry {
 }
 
 export interface DocumentItem {
+  /** Row id: request_id for new scans, env_id for old captures. */
   id: string;
+  /** Capture id (env_id) of the shown scan. */
+  envId?: string;
+  /** Shown scan is a retake of this request. */
+  recaptured?: boolean;
   productName: string;
   fileName: string;
   imageUrl: string;

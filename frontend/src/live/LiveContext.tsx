@@ -18,7 +18,8 @@ import { refreshLists } from './refresh';
 
 export interface LiveEvent {
   id: string; // metadata _id
-  env: string; // capture id (row id)
+  env: string; // capture id (env_id)
+  key?: string; // row id in lists: request_id, else env_id
   ts: string; // capture time ISO
   ean: string;
   batch: string;

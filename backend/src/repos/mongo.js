@@ -3,7 +3,8 @@
  *   environment — one doc per capture (env_id, store_id, …)
  *   metadata    — OCR reads, several per capture; row values = first non-null by newest timestamp
  *                 NEW scans (engine v3, have `started_at`): one doc per scan session, own `client`, `best_images`;
- *                 recaptures reuse env_id → row = newest scan only. Values come from session_results.
+ *                 ONE ROW PER request_id (2026-12-04): retakes → picked scan (is_recapture first, then latest
+ *                 started_at); its _id = session_results.metadata_id → values. Old captures (no request_id) → row per env_id.
  *   session_results — per scan (metadata_id → metadata._id): predicted + edited_values (SDK + dashboard edits)
  *   users       — login (scrypt); access by assigned clients (users.clients), NHQ sees all
  *   store       — store ids (field `id`)
@@ -40,14 +41,19 @@ export const clearAccessCache = (userId) => {
   ownerCache = null;
 };
 
-/** Split team: env_id → assigned user id (only assigned captures). Shared, cached 1 min. */
+/** Split team: env_id → Set of owner ids (only assigned captures; owners are per request → a capture with
+ *  2 requests can have 2 owners). Shared, cached 1 min. */
 let ownerCache = null; // { at, map: Promise<Map> }
 function owners() {
   if (ownerCache && Date.now() - ownerCache.at < ACCESS_TTL_MS) return ownerCache.map;
   const map = col('metadata')
     .find({ assigned_to: { $exists: true } }, { projection: { _id: 0, env_id: 1, assigned_to: 1 } })
     .toArray()
-    .then((docs) => new Map(docs.map((d) => [d.env_id, String(d.assigned_to)])));
+    .then((docs) => {
+      const m = new Map();
+      for (const d of docs) (m.get(d.env_id) ?? m.set(d.env_id, new Set()).get(d.env_id)).add(String(d.assigned_to));
+      return m;
+    });
   ownerCache = { at: Date.now(), map };
   map.catch(() => (ownerCache = null));
   return map;
@@ -96,7 +102,7 @@ async function scope(userId, fresh = false) {
     ]);
     const rows = [...raw.filter((r) => r.env_id).map((r) => ({ env: r.env_id, client: clientKey(r.client_name) })), ...scans].filter((r) => {
       const o = own.get(r.env);
-      return !o || o === userId;
+      return !o || o.has(userId);
     });
     const s = { at: Date.now(), rows, envIds: rows.map((r) => r.env), envSet: new Set(rows.map((r) => r.env)), clientKeys: null, superAdmin, member };
     accessCache.set(userId, s);
@@ -127,10 +133,16 @@ const allowedEnvIds = async (userId) => (await scope(userId)).envIds;
 /** Allowed env ids narrowed by client filter. NONE_KEY = captures with no client (super admin only). */
 async function scopedEnvIds(userId, { client } = {}) {
   const s = await scope(userId);
-  if (!client) return s.envIds;
   const c = client === NONE_KEY ? '' : clientKey(client);
-  return s.rows.filter((r) => r.client === c).map((r) => r.env);
+  const ids = client ? s.rows.filter((r) => r.client === c).map((r) => r.env) : [...s.envIds];
+  // Split team member: rows (requests) owned by others are dropped in rowStages / tsStages.
+  if (s.member) ids.member = userId;
+  return ids;
 }
+
+/** Member only: request rows owned by someone else out (unassigned old rows stay). */
+const memberStage = (envIds) =>
+  envIds?.member ? [{ $match: { $or: [{ assignee: null }, { assignee: envIds.member }] } }] : [];
 
 async function assertCanAccess(userId, envId) {
   if (!(await allowedEnvIds(userId)).includes(envId)) {
@@ -147,22 +159,25 @@ const isoOrNull = (v) => {
 };
 
 /**
- * New scans → request_id, started_at, finished_at, latency_ms of the latest recapture (same pick as the list).
- * Plain find + JS pick (no extra aggregation stages → no Cosmos quirks). Old captures stay without.
+ * New scans → request_id, started_at, finished_at, latency_ms of the shown scan (same pick as the list:
+ * retake first, then latest). Row ids = request_id. Plain find + JS pick (no Cosmos quirks). Old captures stay without.
  */
 async function addScanTimings(rows) {
   const ids = rows.map((r) => r.id);
   const latest = new Map();
+  const rank = (d) => [d.is_recapture ? 1 : 0, new Date(d.started_at).getTime() || 0];
+  const better = (a, b) => { const [x, y] = [rank(a), rank(b)]; return x[0] !== y[0] ? x[0] > y[0] : x[1] > y[1]; };
   for (let i = 0; i < ids.length; i += 1000) {
     const docs = await col('metadata')
       .find(
-        { env_id: { $in: ids.slice(i, i + 1000) }, started_at: { $exists: true } },
-        { projection: { _id: 0, env_id: 1, request_id: 1, started_at: 1, finished_at: 1, latency_ms: 1 } },
+        { request_id: { $in: ids.slice(i, i + 1000) }, started_at: { $exists: true } },
+        { projection: { _id: 0, env_id: 1, request_id: 1, is_recapture: 1, started_at: 1, finished_at: 1, latency_ms: 1 } },
       )
       .toArray();
     for (const d of docs) {
-      const cur = latest.get(d.env_id);
-      if (!cur || new Date(d.started_at) > new Date(cur.started_at)) latest.set(d.env_id, d);
+      const k = String(d.request_id);
+      const cur = latest.get(k);
+      if (!cur || better(d, cur)) latest.set(k, d);
     }
   }
   for (const r of rows) {
@@ -178,8 +193,8 @@ async function addScanTimings(rows) {
 const firstNonNull = (arr) => ({ $arrayElemAt: [{ $filter: { input: arr, cond: { $ne: ['$$this', null] } } }, 0] });
 const toDate = (x) => ({ $convert: { input: x, to: 'date', onError: null, onNull: null } });
 
-/** metadata docs → one row per env_id, with status. */
-const RAW_FIELDS = ['env_id', 'timestamp', 'started_at', 'is_recapture', 'img_url', 'best_images', 'mrp', 'mfg_date', 'expiry_date', 'batch_no', 'ean', 'edited_by', 'edited_at', 'annotation_version', 'annotation_history'];
+/** metadata docs → one row per request_id (old captures without one: per env_id), with status. */
+const RAW_FIELDS = ['env_id', 'request_id', 'assigned_to', 'timestamp', 'started_at', 'is_recapture', 'img_url', 'best_images', 'mrp', 'mfg_date', 'expiry_date', 'batch_no', 'ean', 'edited_by', 'edited_at', 'annotation_version', 'annotation_history'];
 
 // ── New scans: text values from session_results ("01-07-2026", "01/11/2024", "N/A") ──
 /** "", "N/A", "NA", "null", "none" → null. */
@@ -218,6 +233,15 @@ const dmyDate = (x) => ({
   },
 });
 const IS_SCAN = { $ne: [{ $ifNull: ['$scanId', null] }, null] };
+/**
+ * Row key of a metadata doc: request_id (text) when set, else env_id (old captures).
+ * Retakes of one request → one row; a request id shared by several captures (junk ids) → one row too.
+ */
+const ROW_KEY = {
+  $cond: [{ $in: [{ $ifNull: ['$request_id', ''] }, ['']] }, '$env_id', { $toString: '$request_id' }],
+};
+/** Capture (env_id) of a grouped row: the picked scan's, else the old capture's own. */
+const ROW_ENV = { $ifNull: ['$latestScan.env', '$envAny'] };
 /** Text → number (null if not a number). Text → trimmed upper case ('' if missing). */
 const toNum = (x) => ({ $convert: { input: x, to: 'double', onError: null, onNull: null } });
 const normText = (x) => ({ $toUpper: { $trim: { input: { $ifNull: [{ $toString: x }, ''] } } } });
@@ -235,33 +259,41 @@ const predictedOf = {
 };
 
 /**
- * Capture time only (same `ts` as rowStages) → one row { _id: env_id, ts }.
+ * Capture time only (same `ts` + grouping as rowStages) → one row { _id: row key, ts }.
  * Calendar dots / latest day: no session_results lookup, no values → much cheaper.
  */
 function tsStages(envIds) {
   return [
-    { $project: { env_id: 1, timestamp: 1, started_at: 1, is_recapture: 1 } },
+    { $project: { env_id: 1, request_id: 1, timestamp: 1, started_at: 1, is_recapture: 1, assigned_to: 1 } },
     {
       $group: {
-        _id: '$env_id',
+        _id: ROW_KEY,
         ts: { $max: '$timestamp' },
+        envAny: { $first: '$env_id' },
+        assignee: { $max: '$assigned_to' },
         latestScan: {
           $max: {
             $cond: [
               { $ifNull: ['$started_at', false] },
-              { recapture: { $cond: [{ $ifNull: ['$is_recapture', false] }, 1, 0] }, t: '$started_at' },
+              { recapture: { $cond: [{ $ifNull: ['$is_recapture', false] }, 1, 0] }, t: '$started_at', env: '$env_id' },
               null,
             ],
           },
         },
       },
     },
-    { $match: { _id: { $in: envIds } } },
+    { $addFields: { env: ROW_ENV } },
+    { $match: { env: { $in: envIds } } },
+    ...memberStage(envIds),
     { $project: { ts: { $ifNull: ['$ts', '$latestScan.t'] } } },
   ];
 }
 
-/** metadata docs → one row per env_id, with status. envIds = allowed set (filtered AFTER group — $in before group is ~15x slower on Cosmos). */
+/**
+ * metadata docs → one row per request_id (old captures: per env_id), with status. Several docs of one request
+ * (retakes) → the picked scan: is_recapture first, then latest started_at; its _id = session_results.metadata_id.
+ * envIds = allowed captures, matched on the row's env (filtered AFTER group — $in before group is ~15x slower on Cosmos).
+ */
 function rowStages(envIds, { from, to } = {}) {
   const today = startOfToday();
   return [
@@ -269,7 +301,8 @@ function rowStages(envIds, { from, to } = {}) {
     { $sort: { env_id: 1, timestamp: -1 } },
     {
       $group: {
-        _id: '$env_id',
+        _id: ROW_KEY,
+        envAny: { $first: '$env_id' },
         ts: { $first: '$timestamp' },
         img: { $first: '$img_url' },
         // New scans: prefer is_recapture=true first, then latest started_at.
@@ -282,6 +315,7 @@ function rowStages(envIds, { from, to } = {}) {
                 recapture: { $cond: [{ $ifNull: ['$is_recapture', false] }, 1, 0] },
                 t: '$started_at',
                 id: '$_id',
+                env: '$env_id',
                 imgs: '$best_images',
               },
               null,
@@ -309,9 +343,13 @@ function rowStages(envIds, { from, to } = {}) {
         ts: { $ifNull: ['$ts', '$latestScan.t'] },
         scanId: { $ifNull: ['$latestScan.id', null] },
         images: '$latestScan.imgs',
+        env: ROW_ENV,
+        // Picked scan is a retake → small "Recaptured" flag.
+        recaptured: { $eq: ['$latestScan.recapture', 1] },
       },
     },
-    ...(envIds ? [{ $match: { _id: { $in: envIds } } }] : []),
+    ...(envIds ? [{ $match: { env: { $in: envIds } } }] : []),
+    ...memberStage(envIds),
     // Date filter on capture time (latest read), IST days.
     ...(from ? [{ $match: { ts: { $gte: istWindow(from, to).start, $lte: istWindow(from, to).end } } }] : []),
     // New scans → their session_results doc (indexed metadata_id). Old rows have scanId null → no match.
@@ -322,7 +360,7 @@ function rowStages(envIds, { from, to } = {}) {
     { $addFields: { cur: { $mergeObjects: ['$sdk', { $ifNull: ['$sr.dashboard_edited_values', {}] }] } } },
     {
       $project: {
-        ts: 1, img: 1, version: 1, history: 1, images: 1, assignee: 1, scanId: 1,
+        ts: 1, img: 1, version: 1, history: 1, images: 1, assignee: 1, scanId: 1, env: 1, recaptured: 1,
         scan: IS_SCAN,
         noResult: { $and: [IS_SCAN, { $eq: [{ $type: '$sr' }, 'missing'] }] },
         // Scans: edited_by = dashboard user id (SDK edits leave it unset); time = updated_at once edited.
@@ -423,7 +461,7 @@ function searchStage(q) {
   const hidden = HIDDEN_SEARCH[q.toLowerCase().replace(/[\s_-]+/g, '')];
   if (hidden) return [{ $match: { [hidden]: true } }];
   const re = new RegExp(escapeRe(q), 'i');
-  return [{ $match: { $or: [{ batch: re }, { ean: re }, { _id: re }] } }];
+  return [{ $match: { $or: [{ batch: re }, { ean: re }, { _id: re }, { env: re }] } }];
 }
 
 /** EAN / batch drill-down. NONE_KEY = missing ('' or null). */
@@ -544,6 +582,9 @@ function toDto(r, names) {
   const ref = images ? images[0]?.url : r.img;
   return withOutsideEdit({
     id: r._id,
+    // Capture id (env_id) of the shown scan; id = request_id for new scans.
+    envId: r.env ?? r._id,
+    recaptured: !!r.recaptured,
     productName: ean ? `EAN ${ean}` : 'No EAN',
     ean,
     fileName: fileOf(ref),
@@ -612,9 +653,29 @@ async function toDtos(rows) {
   return rows.map((r) => toDto(r, names));
 }
 
-async function getRow(envId) {
-  const [row] = await col('metadata').aggregate([{ $match: { env_id: envId } }, ...rowStages()]).toArray();
+/** Raw row by row key (request_id, or env_id of an old capture). null = not found. */
+async function getRaw(key) {
+  const [row] = await col('metadata')
+    .aggregate([{ $match: { $or: [{ request_id: key }, { env_id: key }] } }, ...rowStages(), { $match: { _id: key } }])
+    .toArray();
+  return row ?? null;
+}
+
+async function getRow(key) {
+  const row = await getRaw(key);
   return row ? (await toDtos([row]))[0] : null;
+}
+
+/** Row the user may open (404 otherwise). */
+async function accessibleRaw(userId, key) {
+  const raw = await getRaw(key);
+  if (!raw) throw new HttpError(404, 'Document not found');
+  await assertCanAccess(userId, raw.env);
+  // Split team member: request owned by someone else → hidden.
+  if (raw.assignee != null && String(raw.assignee) !== String(userId) && (await scope(userId)).member) {
+    throw new HttpError(404, 'Document not found');
+  }
+  return raw;
 }
 
 /** Edited captures only (dashboard history or outside edit) in scope + capture range + search → DTOs. */
@@ -631,13 +692,18 @@ async function editedRows({ from, to, client, q }, user) {
 const liveDoc = (d) => ({
   id: String(d._id),
   env: d.env_id ?? null,
+  // Row key in lists: request_id, else env_id.
+  key: rowKeyOf(d),
   ts: (iso(d.timestamp) ?? iso(d.started_at) ?? (d._id instanceof ObjectId ? d._id.getTimestamp() : new Date())).toISOString(),
   ean: d.ean != null ? String(d.ean) : '',
   batch: d.batch_no != null ? String(d.batch_no) : '',
   // New scans are complete when written (may have no photo) → announce right away.
   hasImage: !!d.img_url || !!d.started_at,
 });
-const LIVE_PROJECTION = { env_id: 1, timestamp: 1, started_at: 1, img_url: 1, ean: 1, batch_no: 1 };
+const LIVE_PROJECTION = { env_id: 1, request_id: 1, timestamp: 1, started_at: 1, img_url: 1, ean: 1, batch_no: 1 };
+
+/** Row key of a doc in JS (same rule as ROW_KEY). */
+const rowKeyOf = (d) => (d.request_id != null && d.request_id !== '' ? String(d.request_id) : (d.env_id ?? null));
 
 // ── New-scan edits (session_results) ─────────────────────────────────────
 const SCAN_KEY = { batch: 'batch', mrp: 'mrp', mfd: 'mfd', expiry: 'exp' };
@@ -685,9 +751,8 @@ async function updateScan(id, latest, cur, metadata, user) {
   return getRow(id);
 }
 
-/** Latest recapture of a new scan (single sort key: Cosmos ignores 2nd keys on ties). null = old capture. */
-const latestScanOf = (envId) =>
-  col('metadata').findOne({ env_id: envId, started_at: { $exists: true } }, { sort: { started_at: -1 }, projection: { _id: 1 } });
+/** Scan shown on a row (same pick as rowStages: retake first, then latest). null = old capture. */
+const scanOf = (raw) => (raw.scanId ? { _id: raw.scanId } : null);
 
 /**
  * Approval of a new scan → session_results.approval:
@@ -725,7 +790,7 @@ async function writeApproval(scan, row, source, user, grnRaw) {
     { metadata_id: scan._id },
     { $set: { ...STATUS_OF[source], approval: approvalDoc(row, source, user?.id ?? null, grnRaw, prev?.approval?.first_at) } },
   );
-  scheduleAccuracy(row.id);
+  scheduleAccuracy(row.envId);
   return getRow(row.id);
 }
 
@@ -882,7 +947,7 @@ async function autoApproveEnvs(envIds, { dry = false } = {}) {
         },
       });
       autoApproved += 1;
-      touched.add(r._id);
+      touched.add(r.env);
     } else if (src === 'auto' || r.metaStatus || r.grnStatus) {
       ops.push({
         updateOne: {
@@ -891,7 +956,7 @@ async function autoApproveEnvs(envIds, { dry = false } = {}) {
         },
       });
       cleared += 1;
-      touched.add(r._id);
+      touched.add(r.env);
     }
   }
   if (dry) return { autoApproved, cleared, dry: true };
@@ -973,14 +1038,14 @@ export const mongoRepo = {
       const [docs, results] = await Promise.all([
         col('metadata')
           .find(since, {
-            projection: { env_id: 1, mrp: 1, mfg_date: 1, expiry_date: 1, batch_no: 1, ean: 1, annotation_version: 1, img_url: 1, result_id: 1 },
+            projection: { env_id: 1, request_id: 1, mrp: 1, mfg_date: 1, expiry_date: 1, batch_no: 1, ean: 1, annotation_version: 1, img_url: 1, result_id: 1 },
           })
           .sort({ _id: -1 })
           .limit(limit)
           .toArray(),
         // New scans are edited in session_results (SDK /update_data + this dashboard).
         col('session_results')
-          .find(since, { projection: { env_id: 1, predicted: 1, edited_values: 1, dashboard_edited_values: 1, edited_by: 1, updated_at: 1 } })
+          .find(since, { projection: { env_id: 1, request_id: 1, predicted: 1, edited_values: 1, dashboard_edited_values: 1, edited_by: 1, updated_at: 1 } })
           .sort({ _id: -1 })
           .limit(limit)
           .toArray(),
@@ -989,11 +1054,13 @@ export const mongoRepo = {
         ...docs.map((d) => ({
           id: String(d._id),
           env: d.env_id ?? null,
+          key: rowKeyOf(d),
           hash: JSON.stringify([d.mrp, d.mfg_date, d.expiry_date, d.batch_no, d.ean, d.annotation_version, d.img_url, d.result_id]),
         })),
         ...results.map((d) => ({
           id: String(d._id),
           env: d.env_id ?? null,
+          key: rowKeyOf(d),
           hash: JSON.stringify([d.predicted, d.edited_values, d.dashboard_edited_values, d.edited_by, d.updated_at]),
         })),
       ]
@@ -1194,7 +1261,8 @@ export const mongoRepo = {
       // Split team member: open on the latest day with captures assigned to THEM (not shared ones).
       if ((await scope(user.id)).member) {
         const own = await owners();
-        const mine = envIds.filter((e) => own.get(e) === String(user.id));
+        const mine = envIds.filter((e) => own.get(e)?.has(String(user.id)));
+        mine.member = String(user.id);
         if (mine.length) {
           const [r] = await col('metadata')
             .aggregate([...tsStages(mine), { $sort: { ts: -1 } }, { $limit: 1 }], { allowDiskUse: true })
@@ -1277,8 +1345,8 @@ export const mongoRepo = {
       const rows = await col('metadata')
         .aggregate(rowStages(envIds, { from, to }), { allowDiskUse: true })
         .toArray();
-      // Scans without a result have no values to compare → left out of stats.
-      const stats = computeEditStats((await toDtos(rows)).filter((d) => !d.noResult), { detail });
+      // Every row counts (same total as the table, 2026-12-04). Scans without a result = images with no edits.
+      const stats = computeEditStats(await toDtos(rows), { detail });
       if (detail && stats.rows?.length) await addScanTimings(stats.rows);
       return stats;
     },
@@ -1301,7 +1369,7 @@ export const mongoRepo = {
       const autoSkipped = all ? 0 : rows.filter((r) => r.scan && !r.noResult && !r.grnEdited && r.autoApproved && isApprovedRow(r)).length;
       const autoIncluded = all ? approved.filter((r) => r.autoApproved).length : 0;
       return {
-        ...computeAccuracy(approved.map((r) => accuracyItem(r, clientOf.get(r._id) ?? '', names)), { total: pool.length }),
+        ...computeAccuracy(approved.map((r) => accuracyItem(r, clientOf.get(r.env) ?? '', names)), { total: pool.length }),
         view: all ? 'all' : 'edited',
         autoSkipped,
         autoIncluded,
@@ -1377,8 +1445,8 @@ export const mongoRepo = {
     },
 
     async get(id, user) {
-      await assertCanAccess(user.id, id);
-      return getRow(id);
+      const raw = await accessibleRaw(user.id, id);
+      return (await toDtos([raw]))[0];
     },
 
     /** Ordered ids (same filter + sort as list) — for prev/next navigation. */
@@ -1406,10 +1474,9 @@ export const mongoRepo = {
      * Values then equal GRN on all fields → both statuses (source auto).
      */
     async approve(id, source, user) {
-      await assertCanAccess(user.id, id);
-      const cur = await getRow(id);
-      if (!cur) return null;
-      const scan = await latestScanOf(id);
+      const raw = await accessibleRaw(user.id, id);
+      const cur = (await toDtos([raw]))[0];
+      const scan = scanOf(raw);
       if (!scan || cur.noResult) throw new HttpError(409, 'Only new scans with a saved result can be approved');
       const sr = await col('session_results').findOne({ metadata_id: scan._id }, { projection: { grn: 1 } });
       const g = grnMeta(sr?.grn);
@@ -1423,21 +1490,20 @@ export const mongoRepo = {
     },
 
     async update(id, metadata, user) {
-      await assertCanAccess(user.id, id);
-      const cur = await getRow(id);
-      if (!cur) return null;
-      // New scan → edit its latest recapture's session_results. Changed values → not approved any more,
+      const raw = await accessibleRaw(user.id, id);
+      const cur = (await toDtos([raw]))[0];
+      // New scan → edit the shown scan's session_results. Changed values → not approved any more,
       // unless they now match GRN on all fields (auto approve).
-      const scan = await latestScanOf(id);
+      const scan = scanOf(raw);
       if (scan) {
         if (!diffFields(cur.metadata, metadata).length) return cur;
         const row = await updateScan(id, scan, cur, metadata, user);
         const sr = await col('session_results').findOne({ metadata_id: scan._id }, { projection: { grn: 1 } });
         if (sameAsGrn(row.metadata, grnMeta(sr?.grn))) return writeApproval(scan, row, 'auto', null, sr?.grn);
-        await clearApproval(scan, id);
+        await clearApproval(scan, raw.env);
         return getRow(id);
       }
-      const [latest] = await col('metadata').find({ env_id: id }).sort({ timestamp: -1 }).limit(1).toArray();
+      const [latest] = await col('metadata').find({ env_id: raw.env }).sort({ timestamp: -1 }).limit(1).toArray();
       const now = new Date();
       const updated = await col('metadata').findOneAndUpdate(
         { _id: latest._id, annotation_version: latest.annotation_version ?? null }, // optimistic lock
