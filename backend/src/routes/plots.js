@@ -22,7 +22,7 @@ import { COLUMN_KEYS, renderPlot } from '../services/plotImage.js';
  *   DELETE /plots/jobs/:id                                    → cancel / throw away
  *   GET    /plots/jobs/:id/file?key=…                         → finished ZIP (key = one-time secret, plain browser link)
  * Job works in batches of 200 (6 at a time) into a temp ZIP: no request timeout, page shows progress.
- * ZIP: <STORE>/<0001>_<requestId>.png, serial per store, oldest first. No store code → NO-STORE/.
+ * ZIP: <STORE>/<requestId>.png (serial per store, oldest first, shown on image). No store code → NO-STORE/.
  * Jobs live in memory: a server restart drops them (temp files cleaned on start).
  */
 const router = Router();
@@ -169,13 +169,18 @@ async function runJob(j, rows, columns) {
   zip.pipe(out);
 
   // Serial per store, oldest first (rows come sorted by capture time).
+  // File name = request id (capture id if none). Same name twice in a store → _2, _3.
   const next4 = new Map();
+  const used = new Map();
   const tasks = rows.map((r) => {
     const store = r.storeCode || NO_STORE;
     const n = (next4.get(store) ?? 0) + 1;
     next4.set(store, n);
     const serial = String(n).padStart(4, '0');
-    return { r, store, serial, file: `${safe(store)}/${serial}_${safe(r.requestId || r.id)}.png` };
+    const base = `${safe(store)}/${safe(r.requestId) || `NO-REQUEST-ID_${safe(r.id)}`}`;
+    const k = (used.get(base) ?? 0) + 1;
+    used.set(base, k);
+    return { r, store, serial, file: `${base}${k > 1 ? `_${k}` : ''}.png` };
   });
 
   for (let b = 0; b < tasks.length && !j.cancel; b += BATCH) {

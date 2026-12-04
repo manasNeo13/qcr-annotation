@@ -159,8 +159,10 @@ export async function renderPlot(row, { columns, serial, storeCode, photo }) {
   ctx.fillStyle = C.subtle;
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  ctx.fillText('Request ID', PAD, BAR_H / 2);
-  const labelW = ctx.measureText('Request ID').width + 12;
+  // No request id (old capture) → say so, show capture id instead.
+  const label = row.requestId ? 'Request ID' : 'No Request ID · Capture ID';
+  ctx.fillText(label, PAD, BAR_H / 2);
+  const labelW = ctx.measureText(label).width + 12;
   const tag = `${storeCode} · ${serial}`;
   ctx.font = '20px Baloo2Bold';
   const tagW = ctx.measureText(tag).width + 32;
