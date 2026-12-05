@@ -17,6 +17,7 @@ import {
   Typography,
 } from '@mui/material';
 import DownloadIcon from '@mui/icons-material/FileDownloadOutlined';
+import dayjs from 'dayjs';
 import { api } from '../api';
 import type { EditStats, StatsFilter } from '../types';
 import { colors } from '../theme';
@@ -34,6 +35,35 @@ const REPORTS: { key: Report; label: string; hint: string }[] = [
 ];
 
 const ALL = '';
+
+/** 'YYYY-MM-DD' list from..to (inclusive). */
+function daysOf(from: string, to: string) {
+  const out: string[] = [];
+  for (let d = dayjs(from); !d.isAfter(dayjs(to), 'day'); d = d.add(1, 'day')) out.push(d.format('YYYY-MM-DD'));
+  return out;
+}
+
+/**
+ * Image-level rows asked one capture day at a time (small, fast answers; a month of prod data in one go
+ * was huge and slow). Totals come from the normal (saved-daily) stats. "All dates" → one call as before.
+ */
+async function loadDetail(filter: StatsFilter, onDay: (done: number, total: number) => void): Promise<EditStats> {
+  if (!filter.from) return api.getStats(filter, true);
+  const days = daysOf(filter.from, filter.to ?? filter.from);
+  const parts: EditStats['rows'][] = new Array(days.length);
+  let done = 0;
+  let next = 0;
+  const worker = async () => {
+    while (next < days.length) {
+      const i = next++;
+      const d = await api.getStats({ ...filter, from: days[i], to: days[i] }, true);
+      parts[i] = d.rows ?? [];
+      onDay(++done, days.length);
+    }
+  };
+  const [totals] = await Promise.all([api.getStats(filter), ...Array.from({ length: Math.min(2, days.length) }, worker)]);
+  return { ...totals, rows: parts.flatMap((r) => r ?? []) };
+}
 
 interface Props {
   open: boolean;
@@ -55,6 +85,7 @@ export default function ExportStatsDialog({ open, onClose, filter, stats }: Prop
   const [annotator, setAnnotator] = useState(ALL);
   const [changedOnly, setChangedOnly] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
   const anyPicked = Object.values(picked).some(Boolean);
@@ -65,7 +96,10 @@ export default function ExportStatsDialog({ open, onClose, filter, stats }: Prop
     setErr(null);
     try {
       const s = picked.detail
-        ? await qc.fetchQuery({ queryKey: ['edit-stats', filter, 'detail'], queryFn: () => api.getStats(filter, true) })
+        ? await qc.fetchQuery({
+            queryKey: ['edit-stats', filter, 'detail'],
+            queryFn: () => loadDetail(filter, (done, total) => setProgress(`Day ${done} of ${total}…`)),
+          })
         : stats ?? (await api.getStats(filter));
 
       const people = annotator ? s.annotators.filter((a) => a.name === annotator) : s.annotators;
@@ -97,6 +131,7 @@ export default function ExportStatsDialog({ open, onClose, filter, stats }: Prop
       setErr((e as Error).message || 'Export failed');
     } finally {
       setBusy(false);
+      setProgress(null);
     }
   };
 
@@ -163,7 +198,7 @@ export default function ExportStatsDialog({ open, onClose, filter, stats }: Prop
           Cancel
         </Button>
         <Button variant="contained" startIcon={<DownloadIcon />} onClick={run} disabled={!anyPicked || busy}>
-          {busy ? 'Preparing…' : 'Download'}
+          {busy ? (progress ?? 'Preparing…') : 'Download'}
         </Button>
       </DialogActions>
     </Dialog>

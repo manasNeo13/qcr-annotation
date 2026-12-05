@@ -1,5 +1,5 @@
 /**
- * Plotted image: capture photo (left) + field table (right) → PNG buffer.
+ * Plotted image: capture photo (left) + field table (right) → JPG buffer (~4x faster + ~5x smaller than PNG).
  * Columns picked by the user: captured (Neophyte read), grn (GRN submitted), sdk (edited in SDK), dash (edited by Neophyte).
  */
 import path from 'node:path';
@@ -142,7 +142,7 @@ async function drawPhoto(ctx, buf, x, y, w, h) {
 /**
  * @param {object} row   from repo.documents.plotRows
  * @param {object} opts  { columns: string[], serial: string, storeCode: string, photo: Buffer|null }
- * @returns {Promise<Buffer>} PNG
+ * @returns {Promise<Buffer>} JPG
  */
 export async function renderPlot(row, { columns, serial, storeCode, photo }) {
   const canvas = createCanvas(W, H);
@@ -246,5 +246,5 @@ export async function renderPlot(row, { columns, serial, storeCode, photo }) {
     lx += 26 + ctx.measureText(text).width + 28;
   }
 
-  return canvas.encode('png');
+  return canvas.encode('jpeg', 90);
 }

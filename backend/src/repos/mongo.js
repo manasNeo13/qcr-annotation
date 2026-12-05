@@ -33,48 +33,124 @@ const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 // ── Access ────────────────────────────────────────────────────────────────
 const accessCache = new Map(); // userId → { at, rows, envIds }
-/** Drop cached store scope (user's stores/role/status changed). No id = everyone. */
+/**
+ * Drop cached store scope (user's stores/role/status changed, team / assignments moved). No id = everyone.
+ * Full: owner list re-read from scratch (owners may have changed, not only been added).
+ */
 export const clearAccessCache = (userId) => {
-  if (userId) return accessCache.delete(userId);
-  accessCache.clear();
-  scanCache = null;
+  if (userId) {
+    clearResults();
+    return accessCache.delete(userId);
+  }
+  refreshAccess();
   ownerCache = null;
 };
 
-/** Split team: env_id → Set of owner ids (only assigned captures; owners are per request → a capture with
- *  2 requests can have 2 owners). Shared, cached 1 min. */
-let ownerCache = null; // { at, map: Promise<Map> }
+/**
+ * Light refresh after new captures / auto-assign: per-user scopes rebuilt on next ask, but the shared lists
+ * (stores, scans, owners) only read what's new since last time — not whole collections every 30s.
+ */
+export const refreshAccess = () => {
+  accessCache.clear();
+  if (scanCache) scanCache.at = 0;
+  if (envCache) envCache.at = 0;
+  if (ownerCache) ownerCache.at = 0;
+};
+
+/** Shared lists: full re-read this often (catches edits / removals the "only new" reads can't see). */
+const FULL_MS = 15 * 60_000;
+
+/**
+ * Split team: env_id → Set of owner ids (only assigned captures; owners are per request → a capture with
+ * 2 requests can have 2 owners). Shared, cached 1 min. Refresh reads only docs assigned since last read
+ * (assigned_at); owner MOVES go through clearAccessCache() → full re-read.
+ */
+let ownerCache = null; // { at, fullAt, since: Date | null, map: Map | null, ready: Promise<Map> }
 function owners() {
-  if (ownerCache && Date.now() - ownerCache.at < ACCESS_TTL_MS) return ownerCache.map;
-  const map = col('metadata')
-    .find({ assigned_to: { $exists: true } }, { projection: { _id: 0, env_id: 1, assigned_to: 1 } })
-    .toArray()
+  if (ownerCache && Date.now() - ownerCache.at < ACCESS_TTL_MS) return ownerCache.ready;
+  const prev = ownerCache && Date.now() - ownerCache.fullAt < FULL_MS ? ownerCache : null;
+  const next = { at: Date.now(), fullAt: prev ? prev.fullAt : Date.now(), since: null, map: null, ready: null };
+  next.ready = (prev ? prev.ready : Promise.resolve(null))
+    .then(() => {
+      const since = prev?.since ?? null;
+      next.since = new Date(Date.now() - 2 * 60_000); // overlap: writes landing slightly late
+      return col('metadata')
+        .find(
+          { assigned_to: { $exists: true }, ...(since ? { assigned_at: { $gte: since } } : {}) },
+          { projection: { _id: 0, env_id: 1, assigned_to: 1 } },
+        )
+        .toArray();
+    })
     .then((docs) => {
-      const m = new Map();
+      const m = prev?.map ?? new Map(); // only ever grows between full reads → safe to add in place
       for (const d of docs) (m.get(d.env_id) ?? m.set(d.env_id, new Set()).get(d.env_id)).add(String(d.assigned_to));
+      next.map = m;
       return m;
     });
-  ownerCache = { at: Date.now(), map };
-  map.catch(() => (ownerCache = null));
-  return map;
+  ownerCache = next;
+  next.ready.catch(() => (ownerCache = null));
+  return next.ready;
 }
 
-/** New-schema scans (have started_at): env_id → client (metadata.client). Shared by all users, cached 1 min. */
-let scanCache = null; // { at, rows: Promise<{ env, client }[]> }
+/**
+ * Old-schema captures: environment rows { env_id, client_name, named } (named = client_name is text).
+ * Shared, cached 1 min; refresh reads only new docs (_id order); whole collection again every 15 min.
+ */
+let envCache = null; // { at, fullAt, lastId, list, ready: Promise<list> }
+function envRows() {
+  if (envCache && Date.now() - envCache.at < ACCESS_TTL_MS) return envCache.ready;
+  const prev = envCache && Date.now() - envCache.fullAt < FULL_MS ? envCache : null;
+  const next = { at: Date.now(), fullAt: prev ? prev.fullAt : Date.now(), lastId: null, list: null, ready: null };
+  next.ready = (prev ? prev.ready : Promise.resolve(null))
+    .then(() => {
+      next.lastId = prev?.lastId ?? null;
+      return col('environment')
+        .find(next.lastId ? { _id: { $gt: next.lastId } } : {}, { projection: { env_id: 1, client_name: 1 } })
+        .sort({ _id: 1 })
+        .toArray();
+    })
+    .then((docs) => {
+      if (docs.length) next.lastId = docs[docs.length - 1]._id;
+      const add = docs.map((d) => ({ env_id: d.env_id, client_name: d.client_name, named: typeof d.client_name === 'string' }));
+      next.list = [...(prev?.list ?? []), ...add];
+      return next.list;
+    });
+  envCache = next;
+  next.ready.catch(() => (envCache = null));
+  return next.ready;
+}
+
+/**
+ * New-schema scans (have started_at): env_id → client (metadata.client). Shared by all users, cached 1 min.
+ * Refresh reads only docs newer than the last one seen (_id order); whole collection again every 15 min.
+ */
+const SCAN_FULL_MS = 15 * 60_000;
+let scanCache = null; // { at, fullAt, lastId, map: Map<env, client>, rows: Promise<{ env, client }[]> }
 function scanEnvs() {
   if (scanCache && Date.now() - scanCache.at < ACCESS_TTL_MS) return scanCache.rows;
-  const rows = col('metadata')
-    .find({ started_at: { $exists: true } }, { projection: { _id: 0, env_id: 1, client: 1 } })
-    .sort({ _id: 1 })
-    .toArray()
+  const prev = scanCache && Date.now() - scanCache.fullAt < SCAN_FULL_MS ? scanCache : null;
+  const next = { at: Date.now(), fullAt: prev ? prev.fullAt : Date.now(), lastId: null, map: null, rows: null };
+  next.rows = (prev ? prev.rows : Promise.resolve(null))
+    .then(() => {
+      next.lastId = prev?.lastId ?? null; // read after prev finished (its lastId is set then)
+      return col('metadata')
+        .find(
+          { started_at: { $exists: true }, ...(next.lastId ? { _id: { $gt: next.lastId } } : {}) },
+          { projection: { env_id: 1, client: 1 } },
+        )
+        .sort({ _id: 1 })
+        .toArray();
+    })
     .then((docs) => {
-      const m = new Map(); // newest scan wins (sorted by insert)
+      const m = new Map(prev?.map ?? []); // newest scan wins (sorted by insert)
       for (const d of docs) if (d.env_id) m.set(d.env_id, clientKey(d.client));
+      if (docs.length) next.lastId = docs[docs.length - 1]._id;
+      next.map = m;
       return [...m].map(([env, client]) => ({ env, client }));
     });
-  scanCache = { at: Date.now(), rows };
-  rows.catch(() => (scanCache = null));
-  return rows;
+  scanCache = next;
+  next.rows.catch(() => (scanCache = null));
+  return next.rows;
 }
 
 /** Client key of a capture: environment.client_name trimmed + lowercased; '' = no client. */
@@ -95,11 +171,7 @@ async function scope(userId, fresh = false) {
   const superAdmin = isSuperAdmin(roleKey(user.role));
   const member = !superAdmin && user.split_team === true;
   if (member) {
-    const [raw, scans, own] = await Promise.all([
-      col('environment').find({}, { projection: { _id: 0, env_id: 1, client_name: 1 } }).toArray(),
-      scanEnvs(),
-      owners(),
-    ]);
+    const [raw, scans, own] = await Promise.all([envRows(), scanEnvs(), owners()]);
     const rows = [...raw.filter((r) => r.env_id).map((r) => ({ env: r.env_id, client: clientKey(r.client_name) })), ...scans].filter((r) => {
       const o = own.get(r.env);
       return !o || o.has(userId);
@@ -111,12 +183,7 @@ async function scope(userId, fresh = false) {
   const mine = clientsOf(user).map(clientKey);
   const [raw, scans] =
     superAdmin || mine.length
-      ? await Promise.all([
-          col('environment')
-            .find(superAdmin ? {} : { client_name: { $type: 'string' } }, { projection: { _id: 0, env_id: 1, client_name: 1 } })
-            .toArray(),
-          scanEnvs(),
-        ])
+      ? await Promise.all([envRows().then((list) => (superAdmin ? list : list.filter((r) => r.named))), scanEnvs()])
       : [[], []];
   const allowed = new Set(mine);
   // Old captures: client from environment. New scans: client from their own metadata doc.
@@ -137,6 +204,9 @@ async function scopedEnvIds(userId, { client } = {}) {
   const ids = client ? s.rows.filter((r) => r.client === c).map((r) => r.env) : [...s.envIds];
   // Split team member: rows (requests) owned by others are dropped in rowStages / tsStages.
   if (s.member) ids.member = userId;
+  // Member, no client picked: sees every client → skip the (huge) capture-id list in queries;
+  // "unassigned or mine" (memberStage) does the filtering.
+  if (s.member && !client) ids.anyEnv = true;
   return ids;
 }
 
@@ -259,11 +329,29 @@ const predictedOf = {
 };
 
 /**
+ * Index-friendly pre-filter on raw capture times, run BEFORE $group (uses timestamp / started_at indexes).
+ * Padded 1 day each side so retakes of a request just across the edge still group together;
+ * the exact IST-day filter on the grouped `ts` still runs after.
+ */
+const PAD_MS = 24 * 60 * 60 * 1000;
+function rawTimeMatch(from, to) {
+  const w = istWindow(from, to);
+  const range = { $gte: new Date(w.start.getTime() - PAD_MS), $lte: new Date(w.end.getTime() + PAD_MS) };
+  return { $match: { $or: [{ timestamp: range }, { started_at: range }] } };
+}
+/** Newest captures only (last N days) → cheap "latest day" lookup. */
+function recentMatch(days) {
+  const since = new Date(Date.now() - days * PAD_MS);
+  return { $match: { $or: [{ timestamp: { $gte: since } }, { started_at: { $gte: since } }] } };
+}
+
+/**
  * Capture time only (same `ts` + grouping as rowStages) → one row { _id: row key, ts }.
  * Calendar dots / latest day: no session_results lookup, no values → much cheaper.
  */
-function tsStages(envIds) {
+function tsStages(envIds, { from, to } = {}) {
   return [
+    ...(from ? [rawTimeMatch(from, to)] : []),
     { $project: { env_id: 1, request_id: 1, timestamp: 1, started_at: 1, is_recapture: 1, assigned_to: 1 } },
     {
       $group: {
@@ -283,7 +371,7 @@ function tsStages(envIds) {
       },
     },
     { $addFields: { env: ROW_ENV } },
-    { $match: { env: { $in: envIds } } },
+    ...(envIds?.anyEnv ? [] : [{ $match: { env: { $in: envIds } } }]),
     ...memberStage(envIds),
     { $project: { ts: { $ifNull: ['$ts', '$latestScan.t'] } } },
   ];
@@ -297,6 +385,7 @@ function tsStages(envIds) {
 function rowStages(envIds, { from, to } = {}) {
   const today = startOfToday();
   return [
+    ...(from ? [rawTimeMatch(from, to)] : []),
     { $project: { ...Object.fromEntries(RAW_FIELDS.map((f) => [f, 1])), pred: predictedOf } },
     { $sort: { env_id: 1, timestamp: -1 } },
     {
@@ -348,7 +437,7 @@ function rowStages(envIds, { from, to } = {}) {
         recaptured: { $eq: ['$latestScan.recapture', 1] },
       },
     },
-    ...(envIds ? [{ $match: { env: { $in: envIds } } }] : []),
+    ...(envIds && !envIds.anyEnv ? [{ $match: { env: { $in: envIds } } }] : []),
     ...memberStage(envIds),
     // Date filter on capture time (latest read), IST days.
     ...(from ? [{ $match: { ts: { $gte: istWindow(from, to).start, $lte: istWindow(from, to).end } } }] : []),
@@ -903,6 +992,7 @@ async function rebuildAccuracy(client) {
 
 /** Rebuild that capture's client's accuracy docs a little later (many clicks / one upload → one rebuild). */
 function scheduleAccuracy(envIdOrClient, { isClient = false } = {}) {
+  clearResults();
   const run = async () => {
     const client = isClient ? envIdOrClient : (await scanEnvs()).find((x) => x.env === envIdOrClient)?.client;
     if (client == null) return;
@@ -968,6 +1058,289 @@ async function autoApproveEnvs(envIds, { dry = false } = {}) {
   return { autoApproved, cleared };
 }
 
+/**
+ * Indexes the dashboard queries lean on (date pre-filter, row lookups, scan join).
+ * Safe to run every start: existing ones are a no-op. One failing (e.g. Cosmos limits) doesn't stop the rest.
+ */
+const INDEXES = [
+  ['metadata', { timestamp: -1 }],
+  ['metadata', { started_at: -1 }],
+  ['metadata', { env_id: 1 }],
+  ['metadata', { request_id: 1 }],
+  ['metadata', { assigned_day: 1 }],
+  ['session_results', { metadata_id: 1 }],
+  ['environment', { env_id: 1 }],
+  ['environment', { client_name: 1 }],
+  ['stats_daily', { day: 1 }],
+  ['metadata', { assigned_at: 1 }],
+];
+async function ensureIndexes() {
+  for (const [name, keys] of INDEXES) {
+    try {
+      await col(name).createIndex(keys);
+    } catch (e) {
+      console.warn(`[repo] index ${name} ${JSON.stringify(keys)} skipped: ${e.message}`);
+    }
+  }
+  console.log('[repo] indexes checked');
+}
+
+/** Newest capture time in scope. Looks at the last 7 days first (index), whole history only if empty. */
+async function latestTsOf(envIds) {
+  for (const head of [[recentMatch(7)], []]) {
+    const [r] = await col('metadata')
+      .aggregate([...head, ...tsStages(envIds), { $sort: { ts: -1 } }, { $limit: 1 }], { allowDiskUse: true })
+      .toArray();
+    if (r?.ts) return r.ts;
+  }
+  return null;
+}
+
+/**
+ * Heavy page results (stats, accuracy) cached per user + filters for 1 min, so repeat opens / the trend chart
+ * don't re-run the big aggregation. Any save / approve / GRN upload here clears it right away;
+ * outside changes (SDK, new captures) show within a minute.
+ */
+const RESULT_TTL_MS = 60_000;
+const resultCache = new Map(); // key → { at, value: Promise }
+const clearResults = () => resultCache.clear();
+function memo(name, user, args, fn) {
+  const key = `${name}|${user.id}|${JSON.stringify(args)}`;
+  const hit = resultCache.get(key);
+  if (hit && Date.now() - hit.at < RESULT_TTL_MS) return hit.value;
+  const value = fn();
+  resultCache.set(key, { at: Date.now(), value });
+  value.catch(() => resultCache.delete(key));
+  if (resultCache.size > 100) resultCache.delete(resultCache.keys().next().value);
+  return value;
+}
+
+// ── Daily stats summary ───────────────────────────────────────────────────
+/**
+ * Edit stats saved per (IST capture day, client) in `stats_daily`, so a range (e.g. the 30-day trend chart)
+ * adds up small saved docs instead of re-reading every capture.
+ *   - Today: never saved, always counted live.
+ *   - Past days: built on first ask. Rebuilt when older than 10 min (last 3 days) / 24 h (older days),
+ *     or right away after a dashboard edit / approve on that day. GRN upload → all days rebuilt on next ask.
+ *   - Every number in a stats result is a plain sum over days and clients → merging is exact.
+ * Not used for: CSV detail rows, "all dates", split team members (own scope) → those stay live.
+ */
+const DAILY = 'stats_daily';
+const DAILY_VER = 1; // bump when computeEditStats output changes → old docs rebuilt
+const DAY_MS = 24 * 60 * 60 * 1000;
+const BUILT = '__built__'; // marker doc per day: { _id: `${day}|__built__`, built_at }
+
+const zeroCounts = () => ({ batch: 0, mrp: 0, mfd: 0, expiry: 0, any: 0 });
+const addCounts = (a, b) => {
+  for (const k of Object.keys(a)) a[k] += b?.[k] ?? 0;
+};
+
+/** Sum stats results (computeEditStats shape, no detail rows) into one. */
+function mergeStats(list) {
+  const out = { total: 0, changed: zeroCounts(), bySource: { dashboard: zeroCounts(), sdk: zeroCounts() }, byDay: [], annotators: [] };
+  const days = new Map();
+  const people = new Map();
+  for (const s of list) {
+    out.total += s.total;
+    addCounts(out.changed, s.changed);
+    addCounts(out.bySource.dashboard, s.bySource?.dashboard);
+    addCounts(out.bySource.sdk, s.bySource?.sdk);
+    for (const d of s.byDay ?? []) {
+      const cur = days.get(d.date) ?? { date: d.date, total: 0, changed: zeroCounts(), bySource: { dashboard: zeroCounts(), sdk: zeroCounts() } };
+      cur.total += d.total;
+      addCounts(cur.changed, d.changed);
+      addCounts(cur.bySource.dashboard, d.bySource?.dashboard);
+      addCounts(cur.bySource.sdk, d.bySource?.sdk);
+      days.set(d.date, cur);
+    }
+    for (const a of s.annotators ?? []) {
+      const cur = people.get(a.name) ?? { name: a.name, images: 0, saves: 0, changed: zeroCounts() };
+      cur.images += a.images;
+      cur.saves += a.saves;
+      addCounts(cur.changed, a.changed);
+      people.set(a.name, cur);
+    }
+  }
+  out.byDay = [...days.values()].filter((d) => d.total > 0).sort((a, b) => a.date.localeCompare(b.date));
+  out.annotators = [...people.values()].sort((a, b) => b.images - a.images || a.name.localeCompare(b.name));
+  return out;
+}
+
+/** Every capture → client key (same sources as the NHQ scope: environment + new scans; scans win). */
+async function envClientMap() {
+  const [raw, scans] = await Promise.all([envRows(), scanEnvs()]);
+  const m = new Map();
+  for (const r of raw) if (r.env_id) m.set(r.env_id, clientKey(r.client_name));
+  for (const r of scans) m.set(r.env, r.client);
+  return m;
+}
+
+/** Count one past day for every client and save it. */
+const building = new Map(); // day → Promise
+function buildDay(day) {
+  if (building.has(day)) return building.get(day);
+  const job = (async () => {
+    const [rows, clientOf] = await Promise.all([
+      col('metadata').aggregate(rowStages(undefined, { from: day, to: day }), { allowDiskUse: true }).toArray(),
+      envClientMap(),
+    ]);
+    // A row belongs to the day of its newest capture. Reused request ids (junk) can have newer docs on a later
+    // day → that row is counted there, not here (else it'd be counted on every day it touched).
+    const end = istWindow(day, day).end;
+    const keys = rows.map((r) => r._id);
+    const later = new Set();
+    for (let i = 0; i < keys.length; i += 1000) {
+      const part = keys.slice(i, i + 1000);
+      const docs = await col('metadata')
+        .find(
+          {
+            $and: [
+              { $or: [{ request_id: { $in: part } }, { env_id: { $in: part } }] },
+              { $or: [{ timestamp: { $gt: end } }, { started_at: { $gt: end } }] },
+            ],
+          },
+          { projection: { _id: 0, request_id: 1, env_id: 1 } },
+        )
+        .toArray();
+      for (const d of docs) later.add(rowKeyOf(d));
+    }
+    const kept = rows.filter((r) => !later.has(r._id));
+    rows.length = 0;
+    rows.push(...kept);
+    const dtos = await toDtos(rows);
+    const byClient = new Map();
+    rows.forEach((r, i) => {
+      const c = clientOf.get(r.env);
+      if (c === undefined) return; // capture outside every scope (no environment / scan) → not in any list either
+      (byClient.get(c) ?? byClient.set(c, []).get(c)).push(dtos[i]);
+    });
+    const now = new Date();
+    const docs = [...byClient].map(([client, list]) => {
+      const { total, changed, bySource, byDay, annotators } = computeEditStats(list);
+      return { _id: `${day}|${client}`, day, client, v: DAILY_VER, total, changed, bySource, byDay, annotators, built_at: now };
+    });
+    await col(DAILY).deleteMany({ day });
+    try {
+      await col(DAILY).insertMany([...docs, { _id: `${day}|${BUILT}`, day, client: BUILT, v: DAILY_VER, built_at: now }], { ordered: false });
+    } catch (e) {
+      if (e.code !== 11000) throw e; // another server built the same day at once → theirs is as good
+    }
+  })().finally(() => building.delete(day));
+  building.set(day, job);
+  return job;
+}
+
+/** Build days one at a time (keeps the DB calm). Errors logged, never thrown. */
+let queue = Promise.resolve();
+function buildDays(days) {
+  queue = queue.then(async () => {
+    for (const d of days) {
+      try {
+        if ((await staleDays([d])).length) await buildDay(d); // may be built already by an earlier queued batch
+      } catch (e) {
+        console.warn(`[stats] build ${d} failed: ${e.message}`);
+      }
+    }
+  });
+  return queue;
+}
+
+/** Keep the last 30 days ready: on start (after 1 min) and every 10 min, rebuild only what's missing / old. */
+const WARM_DAYS = 30;
+function warmDaily() {
+  const run = async () => {
+    try {
+      const today = istDay(new Date());
+      const days = dayList(istDay(new Date(Date.now() - WARM_DAYS * DAY_MS)), today).filter((d) => d < today);
+      await buildDays(await staleDays(days));
+    } catch (e) {
+      console.warn(`[stats] warm failed: ${e.message}`);
+    }
+  };
+  setTimeout(run, 60_000).unref();
+  setInterval(run, 10 * 60_000).unref();
+}
+
+/** Days never built (or built by an older version) → can't answer from saved data. */
+async function missingDays(days) {
+  const marks = await col(DAILY).find({ _id: { $in: days.map((d) => `${d}|${BUILT}`) } }, { projection: { v: 1, day: 1 } }).toArray();
+  const ok = new Set(marks.filter((m) => m.v === DAILY_VER).map((m) => m.day));
+  return days.filter((d) => !ok.has(d));
+}
+
+/** Days needing a (re)build: missing, old version, or too old for how recent the day is. */
+async function staleDays(days) {
+  const marks = await col(DAILY).find({ _id: { $in: days.map((d) => `${d}|${BUILT}`) } }).toArray();
+  const at = new Map(marks.filter((m) => m.v === DAILY_VER).map((m) => [m.day, m.built_at.getTime()]));
+  const now = Date.now();
+  const recent = istDay(new Date(now - 3 * DAY_MS));
+  return days.filter((d) => {
+    const t = at.get(d);
+    if (t == null) return true;
+    return now - t > (d >= recent ? 10 * 60_000 : DAY_MS);
+  });
+}
+
+/** 'YYYY-MM-DD' list from..to (inclusive). */
+function dayList(from, to) {
+  const out = [];
+  for (let t = Date.parse(`${from}T00:00:00Z`), end = Date.parse(`${to}T00:00:00Z`); t <= end; t += DAY_MS) {
+    out.push(new Date(t).toISOString().slice(0, 10));
+  }
+  return out;
+}
+
+/** Saved days after a write on these captures: drop their days → rebuilt on next ask. keys = request_id / env_id. */
+async function dropDaysOf(keys) {
+  const docs = await col('metadata')
+    .find({ $or: [{ request_id: { $in: keys } }, { env_id: { $in: keys } }] }, { projection: { timestamp: 1, started_at: 1 } })
+    .toArray();
+  const days = new Set();
+  for (const d of docs) {
+    const t = d.timestamp ?? d.started_at;
+    if (t instanceof Date) days.add(istDay(t));
+  }
+  if (days.size) await col(DAILY).deleteMany({ day: { $in: [...days] } });
+}
+
+/** Stats from saved days (+ today live). null = can't use the summary for this ask → caller counts live. */
+async function statsFromDaily({ from, to, client }, user) {
+  if (!from) return null;
+  const s = await scope(user.id);
+  if (s.member) return null;
+  const today = istDay(new Date());
+  const days = dayList(from, to ?? from);
+  if (days.length > 400) return null;
+  const past = days.filter((d) => d < today);
+  const [missing, stale] = await Promise.all([missingDays(past), staleDays(past)]);
+  // Many days never built → answer live this time, build them in the background for next time.
+  if (missing.length > 3) {
+    buildDays(stale);
+    return null;
+  }
+  for (const d of missing) await buildDay(d);
+  // Built but a bit old (10 min / 24 h) → answer now with saved numbers, refresh in the background.
+  const old = stale.filter((d) => !missing.includes(d));
+  if (old.length) buildDays(old);
+
+  // Clients this user may see (optionally one picked client).
+  const pick = client ? (client === NONE_KEY ? '' : clientKey(client)) : null;
+  const allowed = (c) => (pick != null ? c === pick : true) && (s.superAdmin || s.clientKeys?.has(c));
+  const saved = past.length
+    ? (await col(DAILY).find({ day: { $in: past }, client: { $ne: BUILT } }).toArray()).filter((d) => allowed(d.client))
+    : [];
+
+  const parts = [...saved];
+  if (days.includes(today)) {
+    const envIds = await scopedEnvIds(user.id, { client });
+    if (envIds.length) {
+      const rows = await col('metadata').aggregate(rowStages(envIds, { from: today, to: today }), { allowDiskUse: true }).toArray();
+      parts.push(computeEditStats(await toDtos(rows)));
+    }
+  }
+  return mergeStats(parts);
+}
+
 // ── Repo ─────────────────────────────────────────────────────────────────
 export const mongoRepo = {
   name: 'mongo',
@@ -980,6 +1353,8 @@ export const mongoRepo = {
     db = client.db();
     await db.command({ ping: 1 });
     console.log(`[repo] mongo — db "${db.databaseName}"`);
+    ensureIndexes(); // background: never blocks startup
+    warmDaily(); // saved daily stats for the last 30 days (background)
 
   },
   async close() {
@@ -1075,7 +1450,7 @@ export const mongoRepo = {
 
     /** New captures announced → store scope caches (env id lists) are stale; lists must include the new ids. */
     onAnnounced() {
-      clearAccessCache();
+      refreshAccess();
     },
 
     /** Events this user may see (same client scope as lists). Throws 401 if account inactive. */
@@ -1234,40 +1609,37 @@ export const mongoRepo = {
     async dayCounts({ from, to, ...f }, user) {
       const envIds = await scopedEnvIds(user.id, f);
       if (!envIds.length) return { days: [], latest: null };
-      const [res] = await col('metadata')
-        .aggregate(
-          [
-            ...tsStages(envIds),
-            {
-              $facet: {
-                latest: [{ $sort: { ts: -1 } }, { $limit: 1 }],
-                days: [
-                  { $match: { ts: { $gte: istWindow(from, to).start, $lte: istWindow(from, to).end } } },
-                  {
-                    $group: {
-                      _id: { $dateToString: { format: '%Y-%m-%d', date: { $add: ['$ts', IST_OFFSET_MS] } } },
-                      count: { $sum: 1 },
-                    },
-                  },
-                  { $sort: { _id: 1 } },
-                ],
+      const w = istWindow(from, to);
+      // Two small queries instead of one full scan: days in the visible window, and the newest capture.
+      const [days, latestTs0] = await Promise.all([
+        col('metadata')
+          .aggregate(
+            [
+              ...tsStages(envIds, { from, to }),
+              { $match: { ts: { $gte: w.start, $lte: w.end } } },
+              {
+                $group: {
+                  _id: { $dateToString: { format: '%Y-%m-%d', date: { $add: ['$ts', IST_OFFSET_MS] } } },
+                  count: { $sum: 1 },
+                },
               },
-            },
-          ],
-          { allowDiskUse: true },
-        )
-        .toArray();
-      let latestTs = res.latest[0]?.ts;
+              { $sort: { _id: 1 } },
+            ],
+            { allowDiskUse: true },
+          )
+          .toArray(),
+        latestTsOf(envIds),
+      ]);
+      const res = { days };
+      let latestTs = latestTs0;
       // Split team member: open on the latest day with captures assigned to THEM (not shared ones).
       if ((await scope(user.id)).member) {
         const own = await owners();
         const mine = envIds.filter((e) => own.get(e)?.has(String(user.id)));
         mine.member = String(user.id);
         if (mine.length) {
-          const [r] = await col('metadata')
-            .aggregate([...tsStages(mine), { $sort: { ts: -1 } }, { $limit: 1 }], { allowDiskUse: true })
-            .toArray();
-          if (r?.ts) latestTs = r.ts;
+          const r = await latestTsOf(mine);
+          if (r) latestTs = r;
         }
       }
       return {
@@ -1339,7 +1711,19 @@ export const mongoRepo = {
     },
 
     /** Edit stats over scoped captures in [from, to] (capture day). */
-    async editStats({ from, to, client, detail }, user) {
+    editStats(f, user) {
+      return memo('stats', user, f, () => mongoRepo.documents.editStatsRaw(f, user));
+    },
+    accuracy(f, user) {
+      return memo('accuracy', user, f, () => mongoRepo.documents.accuracyRaw(f, user));
+    },
+
+    /** Edit stats over scoped captures in [from, to] (capture day). */
+    async editStatsRaw({ from, to, client, detail }, user) {
+      if (!detail) {
+        const fast = await statsFromDaily({ from, to, client }, user);
+        if (fast) return fast;
+      }
       const envIds = await scopedEnvIds(user.id, { client });
       if (!envIds.length) return computeEditStats([], { detail });
       const rows = await col('metadata')
@@ -1352,7 +1736,7 @@ export const mongoRepo = {
     },
 
     /** Accuracy page: approved new scans in [from, to] → Model / GRN vs approved values (lib/accuracy.js). */
-    async accuracy({ from, to, client, view = 'edited' }, user) {
+    async accuracyRaw({ from, to, client, view = 'edited' }, user) {
       const all = view === 'all';
       const envIds = await scopedEnvIds(user.id, { client });
       if (!envIds.length) return { ...computeAccuracy([], { total: 0 }), view: all ? 'all' : 'edited', autoSkipped: 0, autoIncluded: 0 };
@@ -1474,6 +1858,7 @@ export const mongoRepo = {
      * Values then equal GRN on all fields → both statuses (source auto).
      */
     async approve(id, source, user) {
+      clearResults();
       const raw = await accessibleRaw(user.id, id);
       const cur = (await toDtos([raw]))[0];
       const scan = scanOf(raw);
@@ -1490,6 +1875,7 @@ export const mongoRepo = {
     },
 
     async update(id, metadata, user) {
+      clearResults();
       const raw = await accessibleRaw(user.id, id);
       const cur = (await toDtos([raw]))[0];
       // New scan → edit the shown scan's session_results. Changed values → not approved any more,
@@ -1541,6 +1927,7 @@ export const mongoRepo = {
      * the matching session_results doc under a `grn` sub-key. Idempotent on re-upload.
      */
     async upsertGrnData(records, { storeCode = null } = {}) {
+      clearResults();
       if (!records.length) return { inserted: 0, updated: 0, skipped: 0 };
 
       const requestIds = records.map((r) => r.request_id);
@@ -1606,6 +1993,7 @@ export const mongoRepo = {
      * then rebuild all accuracy docs.
      */
     async backfillApprovals({ dry = false } = {}) {
+      clearResults();
       const ids = (await col('session_results').find({ grn: { $exists: true } }, { projection: { metadata_id: 1 } }).toArray()).map((d) => d.metadata_id);
       const envIds = [];
       for (let i = 0; i < ids.length; i += 1000) {
@@ -1635,3 +2023,22 @@ export const mongoRepo = {
   },
 };
 
+
+// Writes → clear cached stats/accuracy again once done (a stats call that ran during the write may have cached old numbers),
+// and drop saved daily stats they touch (edit / approve → that capture's day; GRN upload / backfill → every day).
+for (const name of ['approve', 'update', 'upsertGrnData', 'backfillApprovals']) {
+  const fn = mongoRepo.documents[name];
+  mongoRepo.documents[name] = async function (...args) {
+    try {
+      return await fn.apply(this, args);
+    } finally {
+      try {
+        if (name === 'approve' || name === 'update') await dropDaysOf([String(args[0])]);
+        else if (name === 'upsertGrnData' || !args[0]?.dry) await col(DAILY).deleteMany({});
+      } catch (e) {
+        console.warn(`[stats] drop saved days failed: ${e.message}`);
+      }
+      clearResults();
+    }
+  };
+}

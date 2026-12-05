@@ -280,7 +280,7 @@ export default function SplitTeamTab() {
   const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ADMIN_KEYS.split,
     queryFn: adminApi.split,
-    refetchInterval: 30_000,
+    refetchInterval: 60_000,
   });
   const [adding, setAdding] = useState(false);
   const [dividing, setDividing] = useState(false);

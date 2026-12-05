@@ -21,14 +21,13 @@ import { COLUMN_KEYS, renderPlot } from '../services/plotImage.js';
  *   GET    /plots/jobs/:id                                    → { status, total, done, failed, … }
  *   DELETE /plots/jobs/:id                                    → cancel / throw away
  *   GET    /plots/jobs/:id/file?key=…                         → finished ZIP (key = one-time secret, plain browser link)
- * Job works in batches of 200 (6 at a time) into a temp ZIP: no request timeout, page shows progress.
- * ZIP: <STORE>/<requestId>.png (serial per store, oldest first, shown on image). No store code → NO-STORE/.
+ * Job keeps 12 images in progress at once (next starts as soon as one finishes) into a temp ZIP: no request timeout, page shows progress.
+ * ZIP: <STORE>/<requestId>.jpg (serial per store, oldest first, shown on image). No store code → NO-STORE/.
  * Jobs live in memory: a server restart drops them (temp files cleaned on start).
  */
 const router = Router();
 
 // ── Jobs ──────────────────────────────────────────────────────────────────
-const BATCH = 200;
 const KEEP_MS = 60 * 60_000; // finished ZIP kept 1 h
 const TMP_DIR = path.join(os.tmpdir(), 'qcr-plots');
 fs.rmSync(TMP_DIR, { recursive: true, force: true });
@@ -85,7 +84,7 @@ router.use(requireAuth, async (req, _res, next) => {
 });
 
 const MAX_CAPTURES = 5000;
-const PARALLEL = 6;
+const PARALLEL = 12;
 const FETCH_TIMEOUT_MS = 30_000;
 export const NO_STORE = 'NO-STORE';
 
@@ -180,27 +179,26 @@ async function runJob(j, rows, columns) {
     const base = `${safe(store)}/${safe(r.requestId) || `NO-REQUEST-ID_${safe(r.id)}`}`;
     const k = (used.get(base) ?? 0) + 1;
     used.set(base, k);
-    return { r, store, serial, file: `${base}${k > 1 ? `_${k}` : ''}.png` };
+    return { r, store, serial, file: `${base}${k > 1 ? `_${k}` : ''}.jpg` };
   });
 
-  for (let b = 0; b < tasks.length && !j.cancel; b += BATCH) {
-    const batch = tasks.slice(b, b + BATCH);
-    for (let s = 0; s < batch.length && !j.cancel; s += PARALLEL) {
-      const chunk = batch.slice(s, s + PARALLEL);
-      const res = await Promise.allSettled(
-        chunk.map(async (t) => {
-          const photo = await fetchPhoto(t.r.photo);
-          return renderPlot(t.r, { columns, serial: t.serial, storeCode: t.store, photo });
-        }),
-      );
-      res.forEach((o, i) => {
-        const t = chunk[i];
-        if (o.status === 'fulfilled') zip.append(o.value, { name: t.file, store: true }); // PNG already compressed
-        else j.failed.push(`${t.file}\t${o.reason?.message ?? 'failed'}`);
-      });
-      j.done += chunk.length;
+  // PARALLEL workers pull the next image as soon as theirs is done → one slow photo never holds up the rest.
+  // Results go into the ZIP in finish order (names fixed up front, so order doesn't matter).
+  let next = 0;
+  const worker = async () => {
+    while (!j.cancel && next < tasks.length) {
+      const t = tasks[next++];
+      try {
+        const photo = await fetchPhoto(t.r.photo);
+        const img = await renderPlot(t.r, { columns, serial: t.serial, storeCode: t.store, photo });
+        if (!j.cancel) zip.append(img, { name: t.file, store: true }); // JPG already compressed
+      } catch (e) {
+        j.failed.push(`${t.file}	${e?.message ?? 'failed'}`);
+      }
+      j.done += 1;
     }
-  }
+  };
+  await Promise.all(Array.from({ length: Math.min(PARALLEL, tasks.length) }, worker));
   if (j.cancel) {
     zip.abort();
     out.destroy();

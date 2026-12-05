@@ -1,8 +1,8 @@
 /**
  * Live captures: one checker per tab, shared by all pages.
  *
- *   Asks /live/events every 15s — only while the tab is visible. Hidden tab → no calls at all.
- *   Tab shown again → asks once right away, then every 15s.
+ *   Asks /live/events every 30s — only while the tab is visible. Hidden tab → no calls at all.
+ *   Tab shown again → asks once right away, then every 30s.
  *   Server says `stale` (away too long, gap it can't fill) → lists reload quietly.
  *
  * Deleted captures → `changed` → lists reload quietly (no pill).
@@ -45,7 +45,7 @@ interface LiveCtx {
 
 const Ctx = createContext<LiveCtx | null>(null);
 
-const DEFAULT_POLL_MS = 15_000;
+const DEFAULT_POLL_MS = 30_000;
 const MAX_PENDING = 500;
 const FLASH_MS = 6_000;
 interface PollResult {

@@ -8,7 +8,7 @@
  *   All docs of a request get the same owner; counts = distinct requests.
  * - "New" = request whose FIRST metadata doc was inserted after the team started
  *   (start = earliest split_joined_at). Older captures are never assigned → every member sees them.
- * - Assigner runs always (not only while browsers poll): every 15s + right before live announces.
+ * - Assigner runs always (not only while browsers poll): every 30s + right before live announces.
  *   Recapture of an assigned capture → same owner. New capture → member with fewest captures that day.
  * - Writes are conditional (assigned_to missing) → never overwrites, safe with several backend copies.
  * - Members see: unassigned (old) captures of every client + captures assigned to them (repos/mongo.js scope()).
@@ -18,9 +18,9 @@ import { ObjectId } from 'mongodb';
 import { HttpError } from '../lib/httpError.js';
 import { istDay, istWindow } from '../lib/istDay.js';
 import { isSuperAdmin, roleKey } from '../lib/permissions.js';
-import { clearAccessCache, getDb } from './mongo.js';
+import { clearAccessCache, getDb, refreshAccess } from './mongo.js';
 
-const TICK_MS = 15_000;
+const TICK_MS = 30_000; // same pace as live updates (live also runs it right before announcing)
 const OVERLAP_MS = 120_000;
 const BATCH = 5000;
 // Team re-read from DB this often: other backend copies may have changed it (each copy has its own memory).
@@ -163,7 +163,7 @@ async function assignPass(fromMs) {
   }
   status.assigned += n;
   if (skipped.size > 50_000) skipped.clear();
-  if (n) clearAccessCache();
+  if (n) refreshAccess(); // only new owners added → light refresh, not a full re-read
   return n;
 }
 
@@ -246,6 +246,7 @@ export function stopAssigner() {
 /** Team / assignments changed → reload team, recount, full sweep next tick. */
 function reset() {
   team = null;
+  pastCache = null;
   counts = new Map();
   bookmark = 0;
   skipped.clear();
@@ -259,10 +260,29 @@ async function audit(by, action, changes) {
   await col('annotation_audit').insertOne({ at: new Date(), by: { id: by.id, name: by.name }, action, target, changes });
 }
 
-async function totals() {
+/**
+ * All-time captures per member, for the Split team tab. Days before today are counted once and kept
+ * (they only change on team changes / moves → reset() clears); today is counted live and added on top.
+ * fresh = exact full count (before removing members).
+ */
+let pastCache = null; // { day, value: Promise<Map> }
+async function totals(fresh = false) {
+  if (fresh) return countTotals();
+  const today = istDay(new Date());
+  if (!pastCache || pastCache.day !== today) {
+    const value = countTotals({ $ne: today });
+    pastCache = { day: today, value };
+    value.catch(() => (pastCache = null));
+  }
+  const [past, now] = await Promise.all([pastCache.value, countDay(today)]);
+  const out = new Map(past);
+  for (const [id, n] of now) out.set(id, (out.get(id) ?? 0) + n);
+  return out;
+}
+async function countTotals(day) {
   const rows = await col('metadata')
     .aggregate([
-      { $match: { assigned_to: { $exists: true } } },
+      { $match: { assigned_to: { $exists: true }, ...(day ? { assigned_day: day } : {}) } },
       { $group: { _id: { a: '$assigned_to', e: KEY_EXPR } } },
       { $group: { _id: '$_id.a', n: { $sum: 1 } } },
     ])
@@ -335,7 +355,7 @@ export async function setTeam(ids, by) {
   const add = wanted.filter((id) => !cur.includes(id));
   const remove = cur.filter((id) => !wanted.includes(id));
   if (remove.length) {
-    const t = await totals();
+    const t = await totals(true); // must be exact before removing anyone
     const busy = remove.filter((id) => (t.get(id) ?? 0) > 0);
     if (busy.length) throw new HttpError(409, `Move their captures first: ${busy.join(', ')}`);
   }
