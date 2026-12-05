@@ -43,7 +43,7 @@ export default function DocumentsPage() {
   const live = useLive();
   const onLiveRefresh = (events: LiveEvent[]) => {
     refreshLists(qc);
-    live.flash(events.map((e) => e.env));
+    live.flash(events.map((e) => e.key ?? e.env));
   };
 
   return (

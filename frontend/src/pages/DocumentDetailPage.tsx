@@ -42,6 +42,7 @@ import HistoryPanel from '../components/HistoryPanel';
 import ImageViewer from '../components/ImageViewer';
 import RevealPanel, { type RevealRow } from '../components/RevealPanel';
 import StatusChip from '../components/StatusChip';
+import RecapturedTag from '../components/RecapturedTag';
 import StreamPlayer, { type StreamPlayerHandle } from '../components/StreamPlayer';
 import PageBreadcrumbs, { type Crumb } from '../components/PageBreadcrumbs';
 import { accuracyPath, readDay, readFilter, statsPath } from '../hooks/useListState';
@@ -296,6 +297,7 @@ function DocumentDetail({ id }: { id: string }) {
   const qc = useQueryClient();
   const { user } = useAuth();
   const { can } = useAccess();
+  const [photoTools, setPhotoTools] = useState<HTMLElement | null>(null);
   const canEditCaptures = can('edit_capture');
   // Full-screen photo + video/photos choice stay while stepping through captures.
   const navState = location.state as { full?: boolean; mode?: 'video' | 'images'; focus?: boolean } | null;
@@ -654,9 +656,19 @@ function DocumentDetail({ id }: { id: string }) {
                   {doc.productName}
                 </Typography>
                 <StatusChip status={doc.status} size="medium" />
+                {doc.recaptured && <RecapturedTag size="medium" />}
               </Box>
               <Typography sx={{ fontSize: 13, color: colors.muted, mt: 0.25 }}>
                 Captured {formatDateTime(doc.createdAt)}
+                {/* New scans: row id = request id (old captures have none). */}
+                {doc.envId && doc.envId !== doc.id && (
+                  <>
+                    {' · Request ID '}
+                    <Box component="span" sx={{ fontFamily: 'ui-monospace, monospace', color: colors.textDark, userSelect: 'all' }}>
+                      {doc.id}
+                    </Box>
+                  </>
+                )}
                 {doc.assignedTo ? ` · assigned to ${doc.assignedTo}` : ''}
               </Typography>
             </>
@@ -705,6 +717,9 @@ function DocumentDetail({ id }: { id: string }) {
             <Typography variant="h5" component="h2">
               {media === 'video' ? 'Camera stream' : 'Captured photos'}
             </Typography>
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, ml: 'auto' }}>
+            {/* Photo zoom + full screen (ImageViewer puts its buttons here). */}
+            <Box ref={setPhotoTools} sx={{ display: 'flex', alignItems: 'center', gap: 0.5, '&:empty': { display: 'none' } }} />
             {hasVideo && (
               <ToggleButtonGroup
                 size="small"
@@ -726,6 +741,7 @@ function DocumentDetail({ id }: { id: string }) {
                 </ToggleButton>
               </ToggleButtonGroup>
             )}
+            </Box>
           </Box>
 
           {!doc ? (
@@ -741,6 +757,7 @@ function DocumentDetail({ id }: { id: string }) {
               full={full}
               onFullChange={setFull}
               fullFooter={fullBar}
+              toolbarTarget={photoTools}
               frameHeight={STAGE_H}
             />
           )}
@@ -916,10 +933,10 @@ function DocumentDetail({ id }: { id: string }) {
                       )
                 }
                 footer={
-                  <Typography sx={{ fontSize: 12, color: colors.muted, mt: 0.5 }}>
-                    {doc.version > 1 ? `Edited by ${doc.updatedBy} · ` : 'Captured · '}
-                    {formatDateTime(doc.updatedAt)}
-                  </Typography>
+                  // Capture time is in the page title area → only who edited here.
+                  doc.version > 1 ? (
+                    <Typography sx={{ fontSize: 12, color: colors.muted, mt: 0.5 }}>Edited by {doc.updatedBy}</Typography>
+                  ) : undefined
                 }
               />
 

@@ -23,6 +23,7 @@ import type { DocMetadata, DocumentItem, EditField, ListResponse } from '../type
 import { formatDate, formatDateTime, formatMRP } from '../utils/format';
 import { colors } from '../theme';
 import { FIELD_LABELS as EDIT_LABEL } from '../utils/editStats';
+import RecapturedTag from './RecapturedTag';
 
 interface Props {
   data?: ListResponse;
@@ -286,6 +287,11 @@ export default function DocumentTable({
                       </TableCell>
                       <TableCell sx={{ fontWeight: 600, color: colors.textDark, whiteSpace: 'nowrap' }}>
                         {doc.productName}
+                        {doc.recaptured && (
+                          <Box component="span" sx={{ ml: 1 }}>
+                            <RecapturedTag />
+                          </Box>
+                        )}
                         {doc.assignedTo && (
                           <Box component="span" sx={{ display: 'block', fontSize: 11, fontWeight: 500, color: colors.muted }}>
                             Assigned: {doc.assignedTo}

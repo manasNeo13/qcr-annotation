@@ -14,7 +14,7 @@ export async function accessOf(user) {
 export async function requireGrnUpload(req, _res, next) {
   try {
     req.access ??= await accessOf(req.user);
-    if (!req.access.grnUpload) throw new HttpError(403, 'Only NHQ, admin and split team can upload GRN');
+    if (!req.access.grnUpload) throw new HttpError(403, 'Only NHQ users can upload GRN');
     next();
   } catch (e) {
     next(e);
