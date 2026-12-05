@@ -77,8 +77,8 @@ const EMPTY: Vals = { mrp: '', batch: '', exp: '', mfd: '' };
 const FIELDS: { key: Key; label: string; meta: keyof DocMetadata }[] = [
   { key: 'mrp', label: 'MRP', meta: 'mrp' },
   { key: 'batch', label: 'Batch number', meta: 'batchNumber' },
-  { key: 'exp', label: 'Expiry date', meta: 'expiryDate' },
   { key: 'mfd', label: 'Manufacturing date', meta: 'mfgDate' },
+  { key: 'exp', label: 'Expiry date', meta: 'expiryDate' },
 ];
 
 /** Same meaning? MRP ±0.01, batch ignores spaces/case, dates by day. */
@@ -603,8 +603,8 @@ function DocumentDetail({ id }: { id: string }) {
         <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr 1fr', md: 'repeat(4, minmax(0, 1fr))' }, gap: 1 }}>
           <Field label="MRP" value={formatMRP(doc.metadata.mrp)} />
           <Field label="Batch number" value={doc.metadata.batchNumber || '—'} mono />
-          <Field label="Expiry date" value={formatDate(doc.metadata.expiryDate)} />
           <Field label="Manufacturing date" value={formatDate(doc.metadata.mfgDate)} />
+          <Field label="Expiry date" value={formatDate(doc.metadata.expiryDate)} />
         </Box>
       )}
     </Box>
@@ -853,22 +853,22 @@ function DocumentDetail({ id }: { id: string }) {
                   slotProps={{ htmlInput: { style: { fontFamily: 'ui-monospace, monospace' }, autoComplete: 'off', spellCheck: false } }}
                 />
                 <TextField
-                  label="Expiry date"
-                  type="date"
-                  value={vals.exp}
-                  onChange={setVal('exp')}
-                  error={!!errs.exp}
-                  helperText={errs.exp}
-                  disabled={mutation.isPending}
-                  slotProps={{ inputLabel: { shrink: true } }}
-                />
-                <TextField
                   label="Manufacturing date"
                   type="date"
                   value={vals.mfd}
                   onChange={setVal('mfd')}
                   error={!!errs.mfd}
                   helperText={errs.mfd}
+                  disabled={mutation.isPending}
+                  slotProps={{ inputLabel: { shrink: true } }}
+                />
+                <TextField
+                  label="Expiry date"
+                  type="date"
+                  value={vals.exp}
+                  onChange={setVal('exp')}
+                  error={!!errs.exp}
+                  helperText={errs.exp}
                   disabled={mutation.isPending}
                   slotProps={{ inputLabel: { shrink: true } }}
                 />
