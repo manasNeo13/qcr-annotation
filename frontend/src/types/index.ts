@@ -85,8 +85,9 @@ export interface ApprovalMarks {
 }
 
 export interface Approval {
-  /** What was approved: metadata (values shown), GRN, or auto (values matched GRN on all fields). */
-  source: 'metadata' | 'grn' | 'auto';
+  /** What was approved: metadata (values shown), GRN, auto (values matched GRN on all fields),
+   *  or typed (annotator's full reading on a GRN capture = final). */
+  source: 'metadata' | 'grn' | 'auto' | 'typed';
   by: string | null;
   at: string | null;
   model: ApprovalMarks | null;

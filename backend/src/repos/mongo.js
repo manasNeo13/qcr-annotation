@@ -304,6 +304,18 @@ const dmyDate = (x) => ({
 });
 const IS_SCAN = { $ne: [{ $ifNull: ['$scanId', null] }, null] };
 /**
+ * Batch shown on a scan. A dashboard batch is typed by a person: only '' / 'N/A' (the ⦸ Blank button) is blank,
+ * so a batch that really reads "NA" / "NONE" stays text. Model / SDK batch keep the textOrNull rule.
+ */
+const DASH_BATCH = '$sr.dashboard_edited_values.batch';
+const scanBatch = {
+  $cond: [
+    { $eq: [{ $type: DASH_BATCH }, 'missing'] },
+    textOrNull('$sdk.batch'),
+    { $cond: [{ $in: [{ $trim: { input: { $ifNull: [{ $toString: DASH_BATCH }, ''] } } }, ['', 'N/A']] }, null, DASH_BATCH] },
+  ],
+};
+/**
  * Row key of a metadata doc: request_id (text) when set, else env_id (old captures).
  * Retakes of one request → one row; a request id shared by several captures (junk ids) → one row too.
  */
@@ -458,7 +470,7 @@ function rowStages(envIds, { from, to } = {}) {
         mrp: { $cond: [IS_SCAN, textOrNull('$cur.mrp'), firstNonNull('$mrps')] },
         mfg: { $cond: [IS_SCAN, dmyDate(textOrNull('$cur.mfd')), toDate(firstNonNull('$mfgs'))] },
         exp: { $cond: [IS_SCAN, dmyDate(textOrNull('$cur.exp')), toDate(firstNonNull('$exps'))] },
-        batch: { $cond: [IS_SCAN, textOrNull('$cur.batch'), firstNonNull('$batches')] },
+        batch: { $cond: [IS_SCAN, scanBatch, firstNonNull('$batches')] },
         ean: firstNonNull('$eans'),
         // Original values, flat (Cosmos returns null for $dateFromString inside a nested object) → r.pred in toDto.
         pMrp: { $cond: [IS_SCAN, textOrNull('$sr.predicted.mrp'), firstNonNull('$pMrps')] },
@@ -493,7 +505,11 @@ function rowStages(envIds, { from, to } = {}) {
         approvalRaw: { $ifNull: ['$sr.approval', null] },
         metaStatus: { $eq: ['$sr.metadata_status', true] },
         grnStatus: { $eq: ['$sr.grn_status', true] },
-        approved: { $or: [{ $eq: ['$sr.metadata_status', true] }, { $eq: ['$sr.grn_status', true] }] },
+        // Approved by an annotator's full reading (GRN captures) — may match neither side.
+        typedStatus: { $eq: ['$sr.typed_status', true] },
+        approved: {
+          $or: [{ $eq: ['$sr.metadata_status', true] }, { $eq: ['$sr.grn_status', true] }, { $eq: ['$sr.typed_status', true] }],
+        },
       },
     },
     {
@@ -702,7 +718,7 @@ function toDto(r, names) {
     ...(r.scan && !r.noResult ? { modelData: metaOf({ mrp: r.pMrp, mfg: r.pMfg, exp: r.pExp, batch: r.pBatch }) } : {}),
     approval: (() => {
       const a = r.approvalRaw;
-      if (!a?.at || !(r.metaStatus || r.grnStatus)) return null;
+      if (!a?.at || !(r.metaStatus || r.grnStatus || r.typedStatus)) return null;
       return {
         source: a.source,
         by: a.by != null ? (names?.get(String(a.by)) ?? String(a.by)) : null,
@@ -864,10 +880,11 @@ function approvalDoc(row, source, byId, grnRaw, firstAt) {
 
 /** Which side was approved → session_results.metadata_status / grn_status. auto = both (values = GRN). */
 const STATUS_OF = {
-  metadata: { metadata_status: true, grn_status: false },
-  grn: { metadata_status: false, grn_status: true },
-  auto: { metadata_status: true, grn_status: true },
+  metadata: { metadata_status: true, grn_status: false, typed_status: false },
+  grn: { metadata_status: false, grn_status: true, typed_status: false },
+  auto: { metadata_status: true, grn_status: true, typed_status: false },
 };
+const NOT_APPROVED = { metadata_status: false, grn_status: false, typed_status: false };
 
 /**
  * Approval of a new scan → session_results: metadata_status / grn_status + approval
@@ -883,11 +900,31 @@ async function writeApproval(scan, row, source, user, grnRaw) {
   return getRow(row.id);
 }
 
+/**
+ * Annotator submitted all 4 boxes → typed values are final (human check), approved right away.
+ * source typed, by = annotator. metadata_status / grn_status = typed values equal that side on all fields
+ * (metadata = values shown before the edit: model + SDK edits). typed_status = true either way.
+ */
+async function writeTyped(scan, row, before, user, grnRaw) {
+  const prev = await col('session_results').findOne({ metadata_id: scan._id }, { projection: { 'approval.first_at': 1 } });
+  const status = {
+    metadata_status: APPROVE_FIELDS.every((k) => sameVal(k, row.metadata[k], before[k])),
+    grn_status: sameAsGrn(row.metadata, grnMeta(grnRaw)),
+    typed_status: true,
+  };
+  await col('session_results').updateOne(
+    { metadata_id: scan._id },
+    { $set: { ...status, approval: approvalDoc(row, 'typed', user.id, grnRaw, prev?.approval?.first_at) } },
+  );
+  scheduleAccuracy(row.envId);
+  return getRow(row.id);
+}
+
 /** Values changed after approval → not approved any more (both statuses false, approval removed). */
 async function clearApproval(scan, envId) {
   const res = await col('session_results').updateOne(
-    { metadata_id: scan._id, $or: [{ metadata_status: true }, { grn_status: true }, { approval: { $exists: true } }] },
-    { $set: { metadata_status: false, grn_status: false }, $unset: { approval: '' } },
+    { metadata_id: scan._id, $or: [{ metadata_status: true }, { grn_status: true }, { typed_status: true }, { approval: { $exists: true } }] },
+    { $set: NOT_APPROVED, $unset: { approval: '' } },
   );
   if (res.modifiedCount) scheduleAccuracy(envId);
 }
@@ -910,7 +947,7 @@ const withGrn = (metadata, grnVals) =>
 // ── Accuracy (approved GRN-edited captures) ─────────────────────────────
 /** Approved now: a status is true and values did not change since (SDK edit → not approved). */
 const isApprovedRow = (r) =>
-  (r.metaStatus || r.grnStatus) && !!r.approvalRaw?.final && !diffFields(r.approvalRaw.final, metaOf(r)).length;
+  (r.metaStatus || r.grnStatus || r.typedStatus) && !!r.approvalRaw?.final && !diffFields(r.approvalRaw.final, metaOf(r)).length;
 
 /** Raw row → lib/accuracy item. */
 function accuracyItem(r, client, names) {
@@ -1010,22 +1047,36 @@ function scheduleAccuracy(envIdOrClient, { isClient = false } = {}) {
 
 /**
  * Auto approve after a GRN upload (or backfill): shown values = GRN on all 4 fields → both statuses (source auto).
- * Captures a person approved stay as they are. An earlier auto approval that no longer matches is removed.
- * → { autoApproved, cleared }
+ * Typed readings stay approved; their GRN match (grn_status + approval.grn) is re-checked against the new GRN.
+ * Other person approvals stay as they are. An earlier auto approval that no longer matches is removed.
+ * → { autoApproved, cleared, retyped }
  */
 async function autoApproveEnvs(envIds, { dry = false } = {}) {
-  if (!envIds.length) return { autoApproved: 0, cleared: 0 };
+  if (!envIds.length) return { autoApproved: 0, cleared: 0, retyped: 0 };
   const rows = await col('metadata').aggregate(rowStages(envIds), { allowDiskUse: true }).toArray();
   const ops = [];
   const touched = new Set();
   let autoApproved = 0;
   let cleared = 0;
+  let retyped = 0; // typed readings re-checked against new GRN
   for (const r of rows) {
     if (!r.scan || r.noResult || !r.scanId) continue;
     const metadata = metaOf(r);
     const g = grnMeta(r.grnRaw);
     const src = r.approvalRaw?.source;
     const approvedNow = isApprovedRow(r);
+    // Typed reading (person) → keep it, but re-check it against the new GRN: grn_status + per-field GRN marks.
+    if (approvedNow && src === 'typed') {
+      const grnStatus = sameAsGrn(metadata, g);
+      const grnMarks = g ? marks(r.approvalRaw.final, g) : null;
+      if (grnStatus === !!r.grnStatus && JSON.stringify(grnMarks) === JSON.stringify(r.approvalRaw.grn ?? null)) continue;
+      ops.push({
+        updateOne: { filter: { metadata_id: r.scanId }, update: { $set: { grn_status: grnStatus, 'approval.grn': grnMarks } } },
+      });
+      retyped += 1;
+      touched.add(r.env);
+      continue;
+    }
     if (approvedNow && src !== 'auto') continue; // person approved → keep
     if (sameAsGrn(metadata, g)) {
       if (approvedNow) continue; // already auto approved with these values
@@ -1038,24 +1089,24 @@ async function autoApproveEnvs(envIds, { dry = false } = {}) {
       });
       autoApproved += 1;
       touched.add(r.env);
-    } else if (src === 'auto' || r.metaStatus || r.grnStatus) {
+    } else if (src === 'auto' || r.metaStatus || r.grnStatus || r.typedStatus) {
       ops.push({
         updateOne: {
           filter: { metadata_id: r.scanId },
-          update: { $set: { metadata_status: false, grn_status: false }, $unset: { approval: '' } },
+          update: { $set: NOT_APPROVED, $unset: { approval: '' } },
         },
       });
       cleared += 1;
       touched.add(r.env);
     }
   }
-  if (dry) return { autoApproved, cleared, dry: true };
+  if (dry) return { autoApproved, cleared, retyped, dry: true };
   for (let i = 0; i < ops.length; i += 500) await col('session_results').bulkWrite(ops.slice(i, i + 500), { ordered: false });
   if (touched.size) {
     const clientOf = new Map((await scanEnvs()).map((x) => [x.env, x.client]));
     for (const c of new Set([...touched].map((e) => clientOf.get(e)).filter((c) => c != null))) scheduleAccuracy(c, { isClient: true });
   }
-  return { autoApproved, cleared };
+  return { autoApproved, cleared, retyped };
 }
 
 /**
@@ -1878,16 +1929,13 @@ export const mongoRepo = {
       clearResults();
       const raw = await accessibleRaw(user.id, id);
       const cur = (await toDtos([raw]))[0];
-      // New scan → edit the shown scan's session_results. Changed values → not approved any more,
-      // unless they now match GRN on all fields (auto approve).
+      // New scan → edit the shown scan's session_results. The reading (all 4 boxes) is final:
+      // approved right away (source typed), even if unchanged; statuses say which side it matched.
       const scan = scanOf(raw);
       if (scan) {
-        if (!diffFields(cur.metadata, metadata).length) return cur;
-        const row = await updateScan(id, scan, cur, metadata, user);
         const sr = await col('session_results').findOne({ metadata_id: scan._id }, { projection: { grn: 1 } });
-        if (sameAsGrn(row.metadata, grnMeta(sr?.grn))) return writeApproval(scan, row, 'auto', null, sr?.grn);
-        await clearApproval(scan, raw.env);
-        return getRow(id);
+        const row = diffFields(cur.metadata, metadata).length ? await updateScan(id, scan, cur, metadata, user) : cur;
+        return writeTyped(scan, row, cur.metadata, user, sr?.grn);
       }
       const [latest] = await col('metadata').find({ env_id: raw.env }).sort({ timestamp: -1 }).limit(1).toArray();
       const now = new Date();
