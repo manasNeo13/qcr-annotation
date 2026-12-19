@@ -4,7 +4,7 @@ import type { ListState } from '../hooks/useListState';
 /** "Show all dates" / "Clear filters" buttons for empty lists. */
 export default function EmptyActions({ state }: { state: ListState }) {
   const { allDates, filter, setRange, setSearch, update } = state;
-  const hasFilters = !!(filter.q || filter.status !== 'all' || filter.client || filter.changed || filter.grnEdited || filter.sdkEdited || filter.grnUpdated || filter.autoApproved);
+  const hasFilters = !!(filter.q || filter.status !== 'all' || filter.client || filter.changed || filter.grnEdited || filter.sdkEdited || filter.grnUpdated || filter.autoApproved || filter.invalid);
   return (
     <>
       {!allDates && (
@@ -21,7 +21,7 @@ export default function EmptyActions({ state }: { state: ListState }) {
             setSearch('');
             update({
               q: null, status: null, client: null, changed: null, editor: null, page: null,
-              grnEdited: null, sdkEdited: null, grnUpdated: null, autoApproved: null,
+              grnEdited: null, sdkEdited: null, grnUpdated: null, autoApproved: null, invalid: null,
             });
           }}
         >

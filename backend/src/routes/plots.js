@@ -6,6 +6,7 @@ import { Router } from 'express';
 import archiver from 'archiver';
 import { z } from 'zod';
 import { HttpError } from '../lib/httpError.js';
+import { istDay } from '../lib/istDay.js';
 import { parse } from '../lib/validation.js';
 import { requireAuth } from '../middleware/auth.js';
 import { accessOf } from '../middleware/permissions.js';
@@ -22,7 +23,8 @@ import { COLUMN_KEYS, renderPlot } from '../services/plotImage.js';
  *   DELETE /plots/jobs/:id                                    → cancel / throw away
  *   GET    /plots/jobs/:id/file?key=…                         → finished ZIP (key = one-time secret, plain browser link)
  * Job keeps 12 images in progress at once (next starts as soon as one finishes) into a temp ZIP: no request timeout, page shows progress.
- * ZIP: <STORE>/<requestId>.jpg (serial per store, oldest first, shown on image). No store code → NO-STORE/.
+ * ZIP: <STORE>/<requestId>.jpg; several days picked → <YYYY-MM-DD>/<STORE>/<requestId>.jpg (IST capture day).
+ * Serial per folder, oldest first, shown on image. No store code → NO-STORE/. Marked invalid → INVALID tag on image.
  * Jobs live in memory: a server restart drops them (temp files cleaned on start).
  */
 const router = Router();
@@ -165,7 +167,7 @@ async function photoOf(r) {
 }
 
 /** Make every image into a temp ZIP, 200 per batch; progress on the job. */
-async function runJob(j, rows, columns) {
+async function runJob(j, rows, { columns, from, to }) {
   const out = fs.createWriteStream(j.file);
   const zip = archiver('zip', { zlib: { level: 1 } });
   const closed = new Promise((ok, bad) => {
@@ -175,16 +177,19 @@ async function runJob(j, rows, columns) {
   });
   zip.pipe(out);
 
-  // Serial per store, oldest first (rows come sorted by capture time).
+  // Several days → one folder per day, stores inside.
+  // Serial per folder, oldest first (rows come sorted by capture time).
   // File name = request id (capture id if none). Same name twice in a store → _2, _3.
   const next4 = new Map();
   const used = new Map();
+  const byDate = from !== to;
   const tasks = rows.map((r) => {
     const store = r.storeCode || NO_STORE;
-    const n = (next4.get(store) ?? 0) + 1;
-    next4.set(store, n);
+    const dir = `${byDate ? `${r.capturedAt ? istDay(new Date(r.capturedAt)) : 'NO-DATE'}/` : ''}${safe(store)}`;
+    const n = (next4.get(dir) ?? 0) + 1;
+    next4.set(dir, n);
     const serial = String(n).padStart(4, '0');
-    const base = `${safe(store)}/${safe(r.requestId) || `NO-REQUEST-ID_${safe(r.id)}`}`;
+    const base = `${dir}/${safe(r.requestId) || `NO-REQUEST-ID_${safe(r.id)}`}`;
     const k = (used.get(base) ?? 0) + 1;
     used.set(base, k);
     return { r, store, serial, file: `${base}${k > 1 ? `_${k}` : ''}.jpg` };
@@ -248,7 +253,7 @@ router.post('/jobs', async (req, res, next) => {
     startedAt: Date.now(),
   };
   jobs.set(id, j);
-  runJob(j, rows, f.columns)
+  runJob(j, rows, f)
     .then(() => {
       if (j.cancel) return;
       j.status = 'done';

@@ -11,7 +11,7 @@ const isStatus = (v: string | null): v is StatusFilter => FILTERS.some((f) => f.
 const DEFAULTS: Record<string, string> = { page: '1', status: 'all', q: '' };
 
 /** URL keys that describe the list view (carried into drill-down + detail page). */
-export const VIEW_KEYS = ['q', 'status', 'from', 'to', 'all', 'client', 'changed', 'editor', 'day', 'grnEdited', 'sdkEdited', 'grnUpdated', 'autoApproved', 'approved'] as const;
+export const VIEW_KEYS = ['q', 'status', 'from', 'to', 'all', 'client', 'changed', 'editor', 'day', 'grnEdited', 'sdkEdited', 'grnUpdated', 'autoApproved', 'invalid', 'approved'] as const;
 const EDIT_KEYS: EditKey[] = ['batch', 'mrp', 'mfd', 'expiry', 'any'];
 const isEditKey = (v: string | null): v is EditKey => EDIT_KEYS.includes(v as EditKey);
 
@@ -28,13 +28,13 @@ export function carryParams(params: URLSearchParams, drop: string[] = [], extra:
 
 /** Edit Stats link keeping date range + client + open drill-down section (changed/editor/day/page). */
 export function statsPath(params: URLSearchParams) {
-  const s = carryParams(params, ['q', 'status', 'sdkEdited', 'grnUpdated', 'autoApproved'], params.get('page') ? { page: params.get('page')! } : {}).toString();
+  const s = carryParams(params, ['q', 'status', 'sdkEdited', 'grnUpdated', 'autoApproved', 'invalid'], params.get('page') ? { page: params.get('page')! } : {}).toString();
   return `/stats${s ? `?${s}` : ''}`;
 }
 
 /** Accuracy page link keeping date range + client. */
 export function accuracyPath(params: URLSearchParams) {
-  const s = carryParams(params, ['q', 'status', 'approved', 'changed', 'editor', 'day', 'grnEdited', 'sdkEdited', 'grnUpdated', 'autoApproved']).toString();
+  const s = carryParams(params, ['q', 'status', 'approved', 'changed', 'editor', 'day', 'grnEdited', 'sdkEdited', 'grnUpdated', 'autoApproved', 'invalid']).toString();
   return `/accuracy${s ? `?${s}` : ''}`;
 }
 
@@ -63,6 +63,7 @@ export function readFilter(params: URLSearchParams, scoped = true): ListFilter {
     sdkEdited: params.get('sdkEdited') === '1' ? true : undefined,
     grnUpdated: params.get('grnUpdated') === '1' ? true : undefined,
     autoApproved: params.get('autoApproved') === '1' ? true : undefined,
+    invalid: params.get('invalid') === '1' ? true : undefined,
     approved: params.get('approved') === '1' ? true : undefined,
   };
 }

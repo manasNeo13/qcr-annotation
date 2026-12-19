@@ -64,7 +64,7 @@ const save = (job: Job) => {
 const ALL = '';
 const today = () => new Date(Date.now() + 5.5 * 3600_000).toISOString().slice(0, 10);
 
-/** NHQ: dates + client + filters + columns → ZIP of plotted images, one folder per store. */
+/** NHQ: dates + client + filters + columns → ZIP of plotted images, one folder per store (several days → per date, then store). */
 export default function PlottedImagesDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const [from, setFrom] = useState(today());
   const [to, setTo] = useState(today());
@@ -198,7 +198,10 @@ export default function PlottedImagesDialog({ open, onClose }: { open: boolean; 
     <Dialog open={open} onClose={close} fullWidth maxWidth="sm">
       <DialogTitle sx={{ fontWeight: 700, pb: 0.5 }}>Download plotted images</DialogTitle>
       <DialogContent>
-        <Typography sx={{ color: colors.muted, mb: 2 }}>Photo + field table per capture, one folder per store.</Typography>
+        <Typography sx={{ color: colors.muted, mb: 2 }}>
+          Photo + field table per capture, one folder per store. Several days picked = one folder per date, stores inside. Images
+          marked invalid get a red INVALID tag.
+        </Typography>
 
         <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr' }, gap: 1.5, mt: 1 }}>
           <TextField
@@ -272,7 +275,7 @@ export default function PlottedImagesDialog({ open, onClose }: { open: boolean; 
         {!counting && !!count?.noStore && (
           <Alert severity="warning" sx={{ mt: 1.5 }}>
             {count.noStore} capture{count.noStore === 1 ? ' has' : 's have'} no store code (GRN not uploaded, or uploaded before store codes
-            were saved). {count.noStore === 1 ? 'It' : 'They'} will go in the <b>NO-STORE</b> folder of the same ZIP.
+            were saved). {count.noStore === 1 ? 'It' : 'They'} will go in the <b>NO-STORE</b> folder{from !== to ? ' of each date' : ''} of the same ZIP.
           </Alert>
         )}
         {!picked.length && (

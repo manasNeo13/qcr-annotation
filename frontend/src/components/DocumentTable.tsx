@@ -24,6 +24,7 @@ import { formatDate, formatDateTime, formatMRP } from '../utils/format';
 import { colors } from '../theme';
 import { FIELD_LABELS as EDIT_LABEL } from '../utils/editStats';
 import RecapturedTag from './RecapturedTag';
+import InvalidTag from './InvalidTag';
 
 interface Props {
   data?: ListResponse;
@@ -155,6 +156,7 @@ export default function DocumentTable({
                           {doc.productName}
                         </Typography>
                         <Box sx={{ display: 'flex', gap: 0.5, flexShrink: 0, alignItems: 'center' }}>
+                          {doc.invalid && <InvalidTag info={doc.invalid} />}
                           {doc.grnEdited && (
                             <Box
                               component="span"
@@ -290,6 +292,11 @@ export default function DocumentTable({
                         {doc.recaptured && (
                           <Box component="span" sx={{ ml: 1 }}>
                             <RecapturedTag />
+                          </Box>
+                        )}
+                        {doc.invalid && (
+                          <Box component="span" sx={{ ml: 1 }}>
+                            <InvalidTag info={doc.invalid} />
                           </Box>
                         )}
                         {doc.assignedTo && (

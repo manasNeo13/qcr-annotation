@@ -18,6 +18,10 @@ export const metadataSchema = z
 
 export const updateBodySchema = z.object({ metadata: metadataSchema }).strict();
 
+/** Image invalid (bad photo / not for this project). invalid false = undo. Reason optional. */
+export const INVALID_REASONS = ['bad_photo', 'blurred', 'low_light'];
+export const invalidBodySchema = z.object({ invalid: z.boolean(), reason: z.enum(INVALID_REASONS).nullish() }).strict();
+
 export const loginSchema = z.object({
   email: z.string().trim().toLowerCase().email('Enter a valid email'),
   password: z.string().min(1, 'Password is required'),
@@ -65,6 +69,8 @@ const listBase = z.object({
   sdkEdited: z.string().optional().transform((v) => v === 'true' || v === '1'),
   grnUpdated: z.string().optional().transform((v) => v === 'true' || v === '1'),
   autoApproved: z.string().optional().transform((v) => v === 'true' || v === '1'),
+  // Marked "Image invalid" by a person.
+  invalid: z.string().optional().transform((v) => v === 'true' || v === '1'),
   // Approved filter: only captures approved (Model / GRN / edited).
   approved: z.string().optional().transform((v) => v === 'true' || v === '1'),
 });

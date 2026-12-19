@@ -31,6 +31,14 @@ export interface HistoryEntry {
   editedAt: string;
 }
 
+export type InvalidReason = 'bad_photo' | 'blurred' | 'low_light';
+/** Image marked invalid by a person → left out of edit stats + accuracy. */
+export interface InvalidInfo {
+  reason: InvalidReason | null;
+  by: string | null;
+  at: string | null;
+}
+
 export interface DocumentItem {
   /** Row id: request_id for new scans, env_id for old captures. */
   id: string;
@@ -58,6 +66,8 @@ export interface DocumentItem {
   noResult?: boolean;
   /** Split team: who this capture is assigned to (name). null = shared (old capture). */
   assignedTo?: string | null;
+  /** Image marked invalid. null / missing = fine. */
+  invalid?: InvalidInfo | null;
   /** True when client GRN revalidation data was uploaded and any field was changed. */
   grnEdited?: boolean;
   /** GRN revalidation values from client-submitted Excel. Null when no GRN data uploaded. */
@@ -143,6 +153,8 @@ export interface ListParams {
   sdkEdited?: boolean;
   grnUpdated?: boolean;
   autoApproved?: boolean;
+  /** Filters button: image marked invalid. */
+  invalid?: boolean;
   /** Show only approved captures. */
   approved?: boolean;
 }
@@ -267,6 +279,8 @@ export type EditSource = 'dashboard' | 'sdk';
 
 export interface EditStats {
   total: number;
+  /** Images marked invalid → not in total or any count. */
+  invalid?: number;
   /** Images where final ≠ OCR (any source). */
   changed: FieldCounts;
   /** Images where that source changed the field (a later revert still counts). */
@@ -473,6 +487,8 @@ export interface AccuracyReport {
   total: number;
   /** Auto approved, not GRN-edited → not scored (scan = GRN on all fields). */
   autoSkipped?: number;
+  /** Image marked invalid → not scored. */
+  invalidSkipped?: number;
   /** Keys: ALL, EDITED, NOT_EDITED, client:<key>. */
   groups: Record<string, AccGroup>;
   order: string[];

@@ -139,6 +139,9 @@ async function drawPhoto(ctx, buf, x, y, w, h) {
   ctx.restore();
 }
 
+/** session_results.invalid_reason → words on the image. */
+const INVALID_TEXT = { bad_photo: 'Bad photo', blurred: 'Blurred', low_light: 'Low light' };
+
 /**
  * @param {object} row   from repo.documents.plotRows
  * @param {object} opts  { columns: string[], serial: string, storeCode: string, photo: Buffer|null }
@@ -174,6 +177,16 @@ export async function renderPlot(row, { columns, serial, storeCode, photo }) {
   const top = BAR_H + PAD;
   const photoW = 600;
   await drawPhoto(ctx, photo, PAD, top, photoW, H - top - PAD);
+
+  // Marked invalid by a person → red tag over the photo.
+  if (row.invalid) {
+    const why = INVALID_TEXT[row.invalidReason];
+    const text = why ? `INVALID · ${why}` : 'INVALID';
+    ctx.font = '28px Baloo2Bold';
+    const w = ctx.measureText(text).width + 44;
+    roundRect(ctx, PAD + 20, top + 20, w, 52, 10, C.red);
+    fitText(ctx, text, PAD + 20 + w / 2, top + 47, w - 20, 28, 'Baloo2Bold', '#ffffff');
+  }
 
   // Table, right.
   const tx = PAD + photoW + PAD;

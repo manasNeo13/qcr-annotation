@@ -35,7 +35,7 @@ interface Props {
   state: ListState;
   counts?: Record<StatusFilter, number>;
   searchPlaceholder: string;
-  /** Filters button: SDK edited / GRN updated / Auto approved (everyone) + Client (NHQ + split team). */
+  /** Filters button: SDK edited / GRN updated / Auto approved / Image invalid (everyone) + Client (NHQ + split team). */
   showScope?: boolean;
   /** Show "GRN Edited" toggle filter. */
   showGrnFilter?: boolean;
@@ -89,6 +89,7 @@ const FLAGS = [
   { key: 'sdkEdited', label: 'SDK edited' },
   { key: 'grnUpdated', label: 'GRN updated' },
   { key: 'autoApproved', label: 'Auto approved' },
+  { key: 'invalid', label: 'Image invalid' },
 ] as const;
 
 /** One "Filters" button → popover: client select (if allowed) + tick boxes (lists only). */
@@ -100,7 +101,7 @@ function FiltersButton({ state, client, flags }: { state: ListState; client: boo
   const clear = () =>
     update({
       ...(client ? { client: null } : {}),
-      ...(flags ? { sdkEdited: null, grnUpdated: null, autoApproved: null } : {}),
+      ...(flags ? { sdkEdited: null, grnUpdated: null, autoApproved: null, invalid: null } : {}),
       page: 1,
     });
   return (

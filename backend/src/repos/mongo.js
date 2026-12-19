@@ -516,6 +516,11 @@ function rowStages(envIds, { from, to } = {}) {
             { $or: [{ $eq: ['$sr.metadata_status', true] }, { $eq: ['$sr.grn_status', true] }] },
           ],
         },
+        // Marked "Image invalid" by a person → out of edit stats + accuracy.
+        invalid: { $eq: ['$sr.is_invalid', true] },
+        invalidReason: { $ifNull: ['$sr.invalid_reason', null] },
+        invalidBy: { $ifNull: ['$sr.invalid_by', null] },
+        invalidAt: { $ifNull: ['$sr.invalid_at', null] },
         grnEdited: { $ifNull: ['$sr.grn.edited', false] },
         grnRaw: { $ifNull: ['$sr.grn', null] },
         // Stream pipeline: folder of frames (…/frames/) → played as a short video on the capture page.
@@ -602,6 +607,7 @@ async function filteredRows(f, user) {
     ...(f.sdkEdited ? [{ $match: { sdkEdited: true } }] : []),
     ...(f.grnUpdated ? [{ $match: { grnUpdated: true } }] : []),
     ...(f.autoApproved ? [{ $match: { autoApproved: true } }] : []),
+    ...(f.invalid ? [{ $match: { invalid: true } }] : []),
     ...(f.approved ? [{ $match: { approved: true } }] : []),
   ];
 }
@@ -747,6 +753,14 @@ function toDto(r, names) {
         stale: !!a.final && diffFields(a.final, metaOf(r)).length > 0,
       };
     })(),
+    // Image marked invalid (reason optional); null = fine.
+    invalid: r.invalid
+      ? {
+          reason: r.invalidReason ?? null,
+          by: r.invalidBy != null ? (names?.get(String(r.invalidBy)) ?? String(r.invalidBy)) : null,
+          at: iso(r.invalidAt)?.toISOString() ?? null,
+        }
+      : null,
     grnEdited: !!r.grnEdited,
     // Approved side (session_results.metadata_status / grn_status). Values changed since → not approved.
     ...(() => {
@@ -772,7 +786,7 @@ function toDto(r, names) {
 
 /** Rows → DTOs (resolves scan editor ids to names only when needed). */
 async function toDtos(rows) {
-  const names = rows.some((r) => (r.scan && r.editedBy != null) || r.assignee != null || r.approvalRaw) ? await userNames() : null;
+  const names = rows.some((r) => (r.scan && r.editedBy != null) || r.assignee != null || r.approvalRaw || r.invalid) ? await userNames() : null;
   return rows.map((r) => toDto(r, names));
 }
 
@@ -786,7 +800,7 @@ async function getRaw(key) {
 
 /**
  * For the split team (repos/split.js): row key → { sdk, done }. sdk = same rule as the "SDK edited" filter.
- * done = someone already worked on it (approved or edited in the dashboard).
+ * done = someone already worked on it (approved, marked invalid or edited in the dashboard).
  */
 export async function splitFacts(keys) {
   const out = new Map();
@@ -797,12 +811,12 @@ export async function splitFacts(keys) {
         [
           { $match: { $or: [{ request_id: { $in: part } }, { env_id: { $in: part }, request_id: { $in: [null, ''] } }] } },
           ...rowStages(),
-          { $project: { sdkEdited: 1, approved: 1, dashEdited: 1, editedBy: 1 } },
+          { $project: { sdkEdited: 1, approved: 1, invalid: 1, dashEdited: 1, editedBy: 1 } },
         ],
         { allowDiskUse: true },
       )
       .toArray();
-    for (const r of rows) out.set(String(r._id), { sdk: !!r.sdkEdited, done: !!(r.approved || r.dashEdited || r.editedBy != null) });
+    for (const r of rows) out.set(String(r._id), { sdk: !!r.sdkEdited, done: !!(r.approved || r.invalid || r.dashEdited || r.editedBy != null) });
   }
   return out;
 }
@@ -925,6 +939,7 @@ const STATUS_OF = {
   grn: { metadata_status: false, grn_status: true, typed_status: false },
   auto: { metadata_status: true, grn_status: true, typed_status: false },
 };
+const INVALID_MSG = 'Image is marked invalid — undo that first';
 const NOT_APPROVED = { metadata_status: false, grn_status: false, typed_status: false };
 
 /**
@@ -986,9 +1001,9 @@ const withGrn = (metadata, grnVals) =>
   Object.fromEntries(APPROVE_FIELDS.map((k) => [k, blankVal(grnVals[k]) ? metadata[k] : grnVals[k]]));
 
 // ── Accuracy (approved GRN-edited captures) ─────────────────────────────
-/** Approved now: a status is true and values did not change since (SDK edit → not approved). */
+/** Approved now: not invalid, a status is true and values did not change since (SDK edit → not approved). */
 const isApprovedRow = (r) =>
-  (r.metaStatus || r.grnStatus || r.typedStatus) && !!r.approvalRaw?.final && !diffFields(r.approvalRaw.final, metaOf(r)).length;
+  !r.invalid && (r.metaStatus || r.grnStatus || r.typedStatus) && !!r.approvalRaw?.final && !diffFields(r.approvalRaw.final, metaOf(r)).length;
 
 /** Raw row → lib/accuracy item. */
 function accuracyItem(r, client, names) {
@@ -1101,7 +1116,7 @@ async function autoApproveEnvs(envIds, { dry = false } = {}) {
   let cleared = 0;
   let retyped = 0; // typed readings re-checked against new GRN
   for (const r of rows) {
-    if (!r.scan || r.noResult || !r.scanId) continue;
+    if (!r.scan || r.noResult || !r.scanId || r.invalid) continue; // invalid image → never approved
     const metadata = metaOf(r);
     const g = grnMeta(r.grnRaw);
     const src = r.approvalRaw?.source;
@@ -1124,7 +1139,7 @@ async function autoApproveEnvs(envIds, { dry = false } = {}) {
       const row = { metadata, modelData: metaOf({ mrp: r.pMrp, mfg: r.pMfg, exp: r.pExp, batch: r.pBatch }) };
       ops.push({
         updateOne: {
-          filter: { metadata_id: r.scanId },
+          filter: { metadata_id: r.scanId, is_invalid: { $ne: true } }, // marked invalid meanwhile → skip
           update: { $set: { ...STATUS_OF.auto, approval: approvalDoc(row, 'auto', null, r.grnRaw, r.approvalRaw?.first_at) } },
         },
       });
@@ -1229,11 +1244,12 @@ const addCounts = (a, b) => {
 
 /** Sum stats results (computeEditStats shape, no detail rows) into one. */
 function mergeStats(list) {
-  const out = { total: 0, changed: zeroCounts(), bySource: { dashboard: zeroCounts(), sdk: zeroCounts() }, byDay: [], annotators: [] };
+  const out = { total: 0, invalid: 0, changed: zeroCounts(), bySource: { dashboard: zeroCounts(), sdk: zeroCounts() }, byDay: [], annotators: [] };
   const days = new Map();
   const people = new Map();
   for (const s of list) {
     out.total += s.total;
+    out.invalid += s.invalid ?? 0;
     addCounts(out.changed, s.changed);
     addCounts(out.bySource.dashboard, s.bySource?.dashboard);
     addCounts(out.bySource.sdk, s.bySource?.sdk);
@@ -1308,8 +1324,8 @@ function buildDay(day) {
     });
     const now = new Date();
     const docs = [...byClient].map(([client, list]) => {
-      const { total, changed, bySource, byDay, annotators } = computeEditStats(list);
-      return { _id: `${day}|${client}`, day, client, v: DAILY_VER, total, changed, bySource, byDay, annotators, built_at: now };
+      const { total, invalid, changed, bySource, byDay, annotators } = computeEditStats(list);
+      return { _id: `${day}|${client}`, day, client, v: DAILY_VER, total, invalid, changed, bySource, byDay, annotators, built_at: now };
     });
     await col(DAILY).deleteMany({ day });
     try {
@@ -1840,7 +1856,7 @@ export const mongoRepo = {
       const rows = await col('metadata')
         .aggregate(rowStages(envIds, { from, to }), { allowDiskUse: true })
         .toArray();
-      // Every row counts (same total as the table, 2026-12-04). Scans without a result = images with no edits.
+      // Every row counts (same total as the table, 2026-12-04) except images marked invalid. Scans without a result = images with no edits.
       const stats = computeEditStats(await toDtos(rows), { detail });
       if (detail && stats.rows?.length) await addScanTimings(stats.rows);
       return stats;
@@ -1856,7 +1872,8 @@ export const mongoRepo = {
         scope(user.id),
       ]);
       // edited = GRN-edited captures only (2026-11-28). all = every GRN-uploaded capture, auto approved included (2026-12-03).
-      const pool = rows.filter((r) => r.scan && !r.noResult && (all ? r.grnUpdated : r.grnEdited));
+      const inView = rows.filter((r) => r.scan && !r.noResult && (all ? r.grnUpdated : r.grnEdited));
+      const pool = inView.filter((r) => !r.invalid); // image marked invalid → not scored
       const approved = pool.filter(isApprovedRow);
       const names = approved.length ? await userNames() : null;
       const clientOf = new Map(s.rows.map((x) => [x.env, x.client]));
@@ -1868,6 +1885,7 @@ export const mongoRepo = {
         view: all ? 'all' : 'edited',
         autoSkipped,
         autoIncluded,
+        invalidSkipped: inView.length - pool.length,
       };
     },
 
@@ -1888,6 +1906,7 @@ export const mongoRepo = {
               $project: {
                 ts: 1, img: 1, images: 1, srImages: 1, streamUrl: 1, scanId: 1, scan: 1, sdkEdited: 1, dashEdited: 1, grnEdited: 1, grnRaw: 1,
                 mrp: 1, mfg: 1, exp: 1, batch: 1, pMrp: 1, pMfg: 1, pExp: 1, pBatch: 1, sMrp: 1, sMfg: 1, sExp: 1, sBatch: 1,
+                invalid: 1, invalidReason: 1,
               },
             },
           ],
@@ -1921,6 +1940,8 @@ export const mongoRepo = {
           photo: photo || null,
           stream: r.scan && r.streamUrl ? String(r.streamUrl) : null, // video only → a frame is used
           grnEdited: !!r.grnEdited,
+          invalid: !!r.invalid, // INVALID tag on the image
+          invalidReason: r.invalidReason ?? null,
           captured,
           grn: grnMeta(r.grnRaw),
           sdk: r.sdkEdited ? sdk : null,
@@ -1975,6 +1996,7 @@ export const mongoRepo = {
       const cur = (await toDtos([raw]))[0];
       const scan = scanOf(raw);
       if (!scan || cur.noResult) throw new HttpError(409, 'Only new scans with a saved result can be approved');
+      if (cur.invalid) throw new HttpError(409, INVALID_MSG);
       const sr = await col('session_results').findOne({ metadata_id: scan._id }, { projection: { grn: 1 } });
       const g = grnMeta(sr?.grn);
       let values = cur.metadata;
@@ -1986,10 +2008,40 @@ export const mongoRepo = {
       return writeApproval(scan, row, sameAsGrn(row.metadata, g) ? 'auto' : source, user, sr?.grn);
     },
 
+    /**
+     * "Image invalid" (bad photo / not for this project) → session_results.is_invalid + who / when / optional reason,
+     * approval removed. Left out of edit stats + accuracy, never auto approved. invalid false → fields removed again
+     * (values = GRN → auto approved like any other capture).
+     */
+    async setInvalid(id, { invalid, reason }, user) {
+      clearResults();
+      const raw = await accessibleRaw(user.id, id);
+      const scan = scanOf(raw);
+      if (!scan || raw.noResult) throw new HttpError(409, 'Only new scans with a saved result can be marked invalid');
+      if (invalid) {
+        await col('session_results').updateOne(
+          { metadata_id: scan._id },
+          {
+            $set: { is_invalid: true, invalid_by: user.id, invalid_at: new Date(), ...(reason ? { invalid_reason: reason } : {}) },
+            ...(reason ? {} : { $unset: { invalid_reason: '' } }),
+          },
+        );
+        await clearApproval(scan, raw.env);
+      } else {
+        await col('session_results').updateOne(
+          { metadata_id: scan._id },
+          { $unset: { is_invalid: '', invalid_reason: '', invalid_by: '', invalid_at: '' } },
+        );
+        await autoApproveEnvs([raw.env]);
+      }
+      return getRow(id);
+    },
+
     async update(id, metadata, user) {
       clearResults();
       const raw = await accessibleRaw(user.id, id);
       const cur = (await toDtos([raw]))[0];
+      if (cur.invalid) throw new HttpError(409, INVALID_MSG);
       // New scan → edit the shown scan's session_results. The reading (all 4 boxes) is final:
       // approved right away (source typed), even if unchanged; statuses say which side it matched.
       const scan = scanOf(raw);
@@ -2135,14 +2187,14 @@ export const mongoRepo = {
 
 // Writes → clear cached stats/accuracy again once done (a stats call that ran during the write may have cached old numbers),
 // and drop saved daily stats they touch (edit / approve → that capture's day; GRN upload / backfill → every day).
-for (const name of ['approve', 'update', 'upsertGrnData', 'backfillApprovals']) {
+for (const name of ['approve', 'update', 'setInvalid', 'upsertGrnData', 'backfillApprovals']) {
   const fn = mongoRepo.documents[name];
   mongoRepo.documents[name] = async function (...args) {
     try {
       return await fn.apply(this, args);
     } finally {
       try {
-        if (name === 'approve' || name === 'update') await dropDaysOf([String(args[0])]);
+        if (name === 'approve' || name === 'update' || name === 'setInvalid') await dropDaysOf([String(args[0])]);
         else if (name === 'upsertGrnData' || !args[0]?.dry) await col(DAILY).deleteMany({});
       } catch (e) {
         console.warn(`[stats] drop saved days failed: ${e.message}`);

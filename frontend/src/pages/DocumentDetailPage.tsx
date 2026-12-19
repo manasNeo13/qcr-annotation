@@ -18,6 +18,8 @@ import {
   DialogTitle,
   IconButton,
   InputAdornment,
+  Menu,
+  MenuItem,
   Paper,
   Skeleton,
   TextField,
@@ -35,6 +37,7 @@ import KeyboardIcon from '@mui/icons-material/KeyboardOutlined';
 import VideocamIcon from '@mui/icons-material/VideocamOutlined';
 import PhotoIcon from '@mui/icons-material/PhotoLibraryOutlined';
 import BlockIcon from '@mui/icons-material/Block';
+import InvalidIcon from '@mui/icons-material/HideImageOutlined';
 import { api } from '../api';
 import { useAuth } from '../auth/AuthContext';
 import { useAccess } from '../auth/useAccess';
@@ -44,12 +47,14 @@ import ImageViewer from '../components/ImageViewer';
 import RevealPanel, { type RevealRow } from '../components/RevealPanel';
 import StatusChip from '../components/StatusChip';
 import RecapturedTag from '../components/RecapturedTag';
+import InvalidTag from '../components/InvalidTag';
 import StreamPlayer, { type StreamPlayerHandle } from '../components/StreamPlayer';
 import PageBreadcrumbs, { type Crumb } from '../components/PageBreadcrumbs';
 import { accuracyPath, readDay, readFilter, statsPath } from '../hooks/useListState';
-import type { DocMetadata, DocumentItem } from '../types';
+import type { DocMetadata, DocumentItem, InvalidReason } from '../types';
 import { annotationPath, batchLabel, eanLabel } from '../utils/annotation';
 import { formatDate, formatDateTime, formatMRP } from '../utils/format';
+import { INVALID_REASONS } from '../utils/invalid';
 import { metadataSchema } from '../utils/validation';
 import { colors } from '../theme';
 
@@ -355,6 +360,29 @@ function DocumentDetail({ id }: { id: string }) {
     },
   });
 
+  // "Image invalid": left out of edit stats + accuracy. Marked → next capture; undo stays here.
+  const [invalidMenu, setInvalidMenu] = useState<HTMLElement | null>(null);
+  const invalidMutation = useMutation({
+    mutationFn: (v: { invalid: boolean; reason?: InvalidReason }) => api.setInvalid(id, v.invalid, v.reason),
+    onSuccess: (updated: DocumentItem, v) => {
+      qc.setQueryData(['document', id], updated);
+      for (const k of ['documents', 'groups', 'edit-stats', 'accuracy']) qc.invalidateQueries({ queryKey: [k] });
+      toast.success(v.invalid ? 'Marked invalid' : 'Image is valid again');
+      if (!v.invalid) return;
+      setVals(EMPTY);
+      setBlanks(NO_BLANKS);
+      setErrs({});
+      const next = navRef.current?.nextId;
+      if (next) openCapture(next, true);
+    },
+    onError: (e: Error) => toast.error(e.message || 'Could not save'),
+  });
+  const markInvalid = (reason?: InvalidReason) => {
+    setInvalidMenu(null);
+    invalidMutation.mutate({ invalid: true, reason });
+  };
+  const busy = mutation.isPending || invalidMutation.isPending;
+
   // No placeholder: previous capture's prev/next must never drive this one (caused skips 2 → 4).
   const { data: nav } = useQuery({
     queryKey: ['neighbors', id, filter],
@@ -387,7 +415,11 @@ function DocumentDetail({ id }: { id: string }) {
   /** All 4 boxes needed (value or "Blank") → light checks → save. GRN captures: backend approves the reading. */
   const submit = useCallback(
     (next: boolean) => {
-      if (!doc || mutation.isPending || !canEdit) return;
+      if (!doc || busy || !canEdit) return;
+      if (doc.invalid) {
+        if (next && nav?.nextId) openCapture(nav.nextId, true);
+        return;
+      }
       if (!filled) {
         if (next && nav?.nextId) return openCapture(nav.nextId, true);
         toast.error('Fill all 4 boxes — type a value or press ⦸ for blank');
@@ -424,7 +456,7 @@ function DocumentDetail({ id }: { id: string }) {
       afterSave.current = next ? 'next' : null;
       mutation.mutate(meta);
     },
-    [doc, mutation, canEdit, filled, vals, blanks, nav?.nextId, openCapture],
+    [doc, mutation, busy, canEdit, filled, vals, blanks, nav?.nextId, openCapture],
   );
 
   const back = useCallback(() => {
@@ -437,6 +469,7 @@ function DocumentDetail({ id }: { id: string }) {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement;
       if (t.closest('[role=dialog]') && !t.closest('[data-viewer-full]')) return;
+      if (t.closest('[role=menu]')) return; // "Image invalid" menu handles its own keys
       const mod = e.ctrlKey || e.metaKey;
       if (fullRef.current && e.key === 'Escape') return; // full screen closes itself
       if (mod && e.key.toLowerCase() === 's') {
@@ -573,6 +606,39 @@ function DocumentDetail({ id }: { id: string }) {
     </Box>
   );
 
+  /** Marked invalid → red note + undo instead of the boxes. */
+  const invalidNote = (nav2?: ReactNode) =>
+    doc?.invalid && (
+      <Box sx={{ mt: nav2 ? 0 : 2, display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+        <Alert
+          severity="error"
+          icon={<InvalidIcon fontSize="inherit" />}
+          sx={{ flex: '1 1 320px' }}
+          action={
+            canEdit ? (
+              <Button color="inherit" size="small" disabled={busy} onClick={() => invalidMutation.mutate({ invalid: false })}>
+                Undo
+              </Button>
+            ) : undefined
+          }
+        >
+          <b>Image invalid</b>
+          {doc.invalid.reason ? ` · ${INVALID_REASONS.find((r) => r.value === doc.invalid?.reason)?.label ?? doc.invalid.reason}` : ''}
+          {doc.invalid.by ? ` · by ${doc.invalid.by}` : ''}
+          {doc.invalid.at ? ` · ${formatDateTime(doc.invalid.at)}` : ''}
+          <Box component="span" sx={{ display: 'block', fontSize: 13 }}>
+            Not counted in edit stats or accuracy.
+          </Box>
+        </Alert>
+        {nav?.nextId && (
+          <Button size="small" variant="contained" endIcon={<ArrowForwardIcon />} onClick={() => openCapture(nav.nextId!, true)}>
+            Next
+          </Button>
+        )}
+        {nav2}
+      </Box>
+    );
+
   /** "Your reading" form (4 boxes + submit). Shown under the media, or in the full-screen photo bar (with prev/next). */
   const readingForm = (nav2?: ReactNode) =>
     doc && (
@@ -623,13 +689,44 @@ function DocumentDetail({ id }: { id: string }) {
             </Tooltip>
           )}
         </Box>
-        <Box sx={{ display: 'flex', gap: 1 }}>
+        <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap' }}>
+          {/* New scans only (old captures have no result to mark). */}
+          {doc.images && (
+            <>
+              <Tooltip title="Bad photo or not for this project — left out of stats and accuracy">
+                <span>
+                  <Button
+                    size="small"
+                    variant="outlined"
+                    color="error"
+                    aria-haspopup="menu"
+                    onClick={(e) => setInvalidMenu(e.currentTarget)}
+                    disabled={busy}
+                    startIcon={invalidMutation.isPending ? <CircularProgress size={14} color="inherit" /> : <InvalidIcon />}
+                    sx={{ whiteSpace: 'nowrap' }}
+                  >
+                    Image invalid
+                  </Button>
+                </span>
+              </Tooltip>
+              <Menu anchorEl={invalidMenu} open={!!invalidMenu} onClose={() => setInvalidMenu(null)}>
+                {INVALID_REASONS.map((r) => (
+                  <MenuItem key={r.value} onClick={() => markInvalid(r.value)}>
+                    {r.label}
+                  </MenuItem>
+                ))}
+                <MenuItem onClick={() => markInvalid()} sx={{ color: colors.muted }}>
+                  Skip reason
+                </MenuItem>
+              </Menu>
+            </>
+          )}
           <Button
             size="small"
             variant="outlined"
             color="secondary"
             onClick={() => (setVals(EMPTY), setBlanks(NO_BLANKS), setErrs({}), setSent(false))}
-            disabled={!filled || mutation.isPending}
+            disabled={!filled || busy}
           >
             Clear
           </Button>
@@ -639,7 +736,7 @@ function DocumentDetail({ id }: { id: string }) {
                 size="small"
                 type="submit"
                 variant={nav?.nextId ? 'outlined' : 'contained'}
-                disabled={mutation.isPending || !filled}
+                disabled={busy || !filled}
                 startIcon={mutation.isPending && !afterSave.current ? <CircularProgress size={14} color="inherit" /> : <CheckIcon />}
               >
                 Submit values
@@ -653,7 +750,7 @@ function DocumentDetail({ id }: { id: string }) {
                   size="small"
                   variant="contained"
                   onClick={() => submit(true)}
-                  disabled={mutation.isPending}
+                  disabled={busy}
                   endIcon={mutation.isPending && afterSave.current ? <CircularProgress size={14} color="inherit" /> : <ArrowForwardIcon />}
                   sx={{ whiteSpace: 'nowrap' }}
                 >
@@ -714,6 +811,8 @@ function DocumentDetail({ id }: { id: string }) {
           <Alert severity="info">No result saved for this scan yet, so there are no values to edit.</Alert>
           {navBox}
         </Box>
+      ) : doc.invalid ? (
+        invalidNote(navBox)
       ) : canEdit ? (
         readingForm(navBox)
       ) : (
@@ -769,6 +868,7 @@ function DocumentDetail({ id }: { id: string }) {
                 </Typography>
                 <StatusChip status={doc.status} size="medium" />
                 {doc.recaptured && <RecapturedTag size="medium" />}
+                {doc.invalid && <InvalidTag info={doc.invalid} size="medium" />}
               </Box>
               <Typography sx={{ fontSize: 13, color: colors.muted, mt: 0.25 }}>
                 Captured {formatDateTime(doc.createdAt)}
@@ -887,6 +987,8 @@ function DocumentDetail({ id }: { id: string }) {
             <Alert severity="info" sx={{ mt: 2 }}>
               No result saved for this scan yet, so there are no values to compare or edit.
             </Alert>
+          ) : doc?.invalid ? (
+            !full && invalidNote()
           ) : doc && canEdit && !full ? (
             readingForm()
           ) : null}
