@@ -10,7 +10,7 @@ import { parse } from '../lib/validation.js';
 import { requireAuth } from '../middleware/auth.js';
 import { accessOf } from '../middleware/permissions.js';
 import { repo } from '../repos/index.js';
-import { signBlobUrl } from '../services/sas.js';
+import { signBlobUrl, signedFrames } from '../services/sas.js';
 import { COLUMN_KEYS, renderPlot } from '../services/plotImage.js';
 
 /**
@@ -156,6 +156,14 @@ async function fetchPhoto(ref) {
   }
 }
 
+/** Photo of a capture; none saved (newer scans: video only) → middle frame of its video. */
+async function photoOf(r) {
+  const photo = await fetchPhoto(r.photo);
+  if (photo || !r.stream) return photo;
+  const frames = await signedFrames(r.stream).catch(() => []);
+  return fetchPhoto(frames[Math.floor(frames.length / 2)]);
+}
+
 /** Make every image into a temp ZIP, 200 per batch; progress on the job. */
 async function runJob(j, rows, columns) {
   const out = fs.createWriteStream(j.file);
@@ -189,7 +197,7 @@ async function runJob(j, rows, columns) {
     while (!j.cancel && next < tasks.length) {
       const t = tasks[next++];
       try {
-        const photo = await fetchPhoto(t.r.photo);
+        const photo = await photoOf(t.r);
         const img = await renderPlot(t.r, { columns, serial: t.serial, storeCode: t.store, photo });
         if (!j.cancel) zip.append(img, { name: t.file, store: true }); // JPG already compressed
       } catch (e) {

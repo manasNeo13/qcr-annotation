@@ -4,6 +4,8 @@ import {
   Badge,
   Box,
   Button,
+  Checkbox,
+  FormControlLabel,
   IconButton,
   InputAdornment,
   MenuItem,
@@ -33,7 +35,7 @@ interface Props {
   state: ListState;
   counts?: Record<StatusFilter, number>;
   searchPlaceholder: string;
-  /** Client dropdown (NHQ only — others are locked to their own clients). */
+  /** Filters button: SDK edited / GRN updated / Auto approved (everyone) + Client (NHQ + split team). */
   showScope?: boolean;
   /** Show "GRN Edited" toggle filter. */
   showGrnFilter?: boolean;
@@ -83,10 +85,24 @@ function ScopeFields({ scope, stack }: { scope: ReturnType<typeof useScope>; sta
   );
 }
 
-/** Narrower screens: one "Filters" button → popover with the client select. */
-function ScopeButton({ scope }: { scope: ReturnType<typeof useScope> }) {
+const FLAGS = [
+  { key: 'sdkEdited', label: 'SDK edited' },
+  { key: 'grnUpdated', label: 'GRN updated' },
+  { key: 'autoApproved', label: 'Auto approved' },
+] as const;
+
+/** One "Filters" button → popover: client select (if allowed) + tick boxes (lists only). */
+function FiltersButton({ state, client, flags }: { state: ListState; client: boolean; flags: boolean }) {
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
-  const { activeCount, setScope } = scope;
+  const scope = useScope(state);
+  const { filter, update } = state;
+  const activeCount = (client ? scope.activeCount : 0) + (flags ? FLAGS.filter((f) => filter[f.key]).length : 0);
+  const clear = () =>
+    update({
+      ...(client ? { client: null } : {}),
+      ...(flags ? { sdkEdited: null, grnUpdated: null, autoApproved: null } : {}),
+      page: 1,
+    });
   return (
     <>
       <Badge badgeContent={activeCount} color="primary" overlap="rectangular" sx={{ flexShrink: 0 }}>
@@ -111,20 +127,37 @@ function ScopeButton({ scope }: { scope: ReturnType<typeof useScope> }) {
         <Box sx={{ display: 'flex', alignItems: 'center', mb: 1.5 }}>
           <Typography sx={{ fontWeight: 700, flex: 1 }}>Filters</Typography>
           {activeCount > 0 && (
-            <Button size="small" onClick={() => setScope({ client: null })}>
+            <Button size="small" onClick={clear}>
               Clear
             </Button>
           )}
         </Box>
         <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2, pt: 0.5 }}>
-          <ScopeFields scope={scope} stack />
+          {client && <ScopeFields scope={scope} stack />}
+          {flags && (
+            <Box sx={{ display: 'flex', flexDirection: 'column' }}>
+              {FLAGS.map((f) => (
+                <FormControlLabel
+                  key={f.key}
+                  label={f.label}
+                  control={
+                    <Checkbox
+                      size="small"
+                      checked={!!filter[f.key]}
+                      onChange={(e) => update({ [f.key]: e.target.checked ? '1' : null, page: 1 })}
+                    />
+                  }
+                />
+              ))}
+            </Box>
+          )}
         </Box>
       </Popover>
     </>
   );
 }
 
-/** Client filter — NHQ + split team members (they see every client); nothing for everyone else. */
+/** Client filter (Stats / Accuracy pages) — NHQ + split team members (they see every client); nothing for everyone else. */
 export function ScopeFilters({ state }: { state: ListState }) {
   const { me } = useAccess();
   if (!me?.superAdmin && !me?.splitTeam) return null;
@@ -141,7 +174,7 @@ function ScopeFiltersInner({ state }: { state: ListState }) {
       </Box>
       {/* Otherwise: compact button. */}
       <Box sx={{ display: { xs: 'flex', xl: 'none' }, flexShrink: 0 }}>
-        <ScopeButton scope={scope} />
+        <FiltersButton state={state} client flags={false} />
       </Box>
     </>
   );
@@ -195,7 +228,7 @@ export default function ListToolbar({ state, counts, searchPlaceholder, showScop
             },
           }}
         />
-        {scopeOn && <ScopeFilters state={state} />}
+        {showScope && <FiltersButton state={state} client={scopeOn} flags />}
       </Box>
       <Box
         className="scrollbar-hide"

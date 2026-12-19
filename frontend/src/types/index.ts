@@ -139,6 +139,10 @@ export interface ListParams {
   editor?: string;
   /** Show only captures with GRN revalidation changes. */
   grnEdited?: boolean;
+  /** Filters button: SDK changed a value / GRN uploaded / approved automatically. */
+  sdkEdited?: boolean;
+  grnUpdated?: boolean;
+  autoApproved?: boolean;
   /** Show only approved captures. */
   approved?: boolean;
 }
@@ -367,6 +371,8 @@ export interface SplitMember {
   joinedAt: string | null;
   /** Captures assigned today (IST) / in total. */
   today: number;
+  /** Part of `today` that is SDK edited. */
+  todaySdk: number;
   total: number;
 }
 export interface SplitOverview {
@@ -387,13 +393,25 @@ export interface SplitAssigner {
   lastError: { at: string | null; message: string } | null;
   /** Active members this copy knows about. */
   members: number;
+  /** New captures waiting ~2 min for a possible SDK edit before they get a person. */
+  waiting: number;
   /** Today on this copy: new captures found, shared out, kept shared (began before the team). */
   today: { found: number; assigned: number; keptShared: number };
 }
+export interface SplitKinds {
+  sdk: number;
+  normal: number;
+}
 export interface SplitDivideResult {
+  /** Captures that get a (new) person = shared + moved. */
   captures: number;
-  days: { day: string; captures: number }[];
-  perMember: { id: string; captures: number }[];
+  /** Nobody had them yet. */
+  shared: number;
+  /** Moved from one person to another. */
+  moved: number;
+  /** Days with captures. */
+  days: number;
+  perMember: { id: string; before: SplitKinds; after: SplitKinds }[];
   done: boolean;
 }
 

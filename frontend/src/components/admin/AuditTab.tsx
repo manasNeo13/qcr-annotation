@@ -34,7 +34,7 @@ const ACTION: Record<AuditEntry['action'], string> = {
   'split.add': 'Added to split team',
   'split.remove': 'Removed from split team',
   'split.move': 'Moved captures',
-  'split.divide': 'Divided past days',
+  'split.divide': 'Balanced past days',
   'login.success': 'Signed in',
   'login.failed': 'Failed sign-in',
   'login.locked': 'Locked out',

@@ -500,7 +500,7 @@ export default function AccuracyPage() {
 
   // Detail page: prev/next walks approved captures in this range; Back returns here.
   const open = (id: string) => {
-    const qs = carryParams(params, ['q', 'status', 'changed', 'editor', 'day', 'grnEdited'], { approved: '1', src: 'accuracy' });
+    const qs = carryParams(params, ['q', 'status', 'changed', 'editor', 'day', 'grnEdited', 'sdkEdited', 'grnUpdated', 'autoApproved'], { approved: '1', src: 'accuracy' });
     navigate(`/documents/${encodeURIComponent(id)}?${qs}`);
   };
   // Client groups only help when more than one client is in the report.

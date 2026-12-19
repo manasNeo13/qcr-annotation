@@ -96,6 +96,14 @@ async function collect() {
   return ready;
 }
 
+/** Split team: captures handed to a member since the last tick (after the SDK-edit wait, or swapped). */
+async function collectAssigned() {
+  const now = Date.now();
+  const list = (await repo.live.assignedSince(now - 2 * OVERLAP_MS - POLL_MS)).filter((e) => !seen.has(`${e.id}>${e.to}`));
+  for (const e of list) seen.set(`${e.id}>${e.to}`, now);
+  return list.map((e) => ({ ...e, stores: [], at: now }));
+}
+
 /** Compare fingerprints with last tick → edited captures [{ env, key }]. */
 async function detectEdits() {
   const since = Date.now() - EDIT_WINDOW_MS;
@@ -117,7 +125,10 @@ async function tick() {
   if (!isActive()) return; // nobody watching → stop; next poll restarts
   try {
     await split?.assignNow().catch((e) => console.warn(`[split] assign failed: ${e.message}`));
+    const first = !primed;
     const events = await collect();
+    const handed = await collectAssigned(); // first tick: only marks as seen
+    if (!first) events.push(...handed);
     const edited = await detectEdits();
     failures = 0;
     if (edited.length) {

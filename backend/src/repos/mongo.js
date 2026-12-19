@@ -176,7 +176,7 @@ async function scope(userId, fresh = false) {
       const o = own.get(r.env);
       return !o || o.has(userId);
     });
-    const s = { at: Date.now(), rows, envIds: rows.map((r) => r.env), envSet: new Set(rows.map((r) => r.env)), clientKeys: null, superAdmin, member };
+    const s = { at: Date.now(), rows, envIds: rows.map((r) => r.env), envSet: new Set(rows.map((r) => r.env)), own, clientKeys: null, superAdmin, member };
     accessCache.set(userId, s);
     return s;
   }
@@ -210,9 +210,25 @@ async function scopedEnvIds(userId, { client } = {}) {
   return ids;
 }
 
-/** Member only: request rows owned by someone else out (unassigned old rows stay). */
+/**
+ * Member only: request rows owned by someone else out (unassigned old rows stay).
+ * Brand-new unassigned rows wait ~2 min for the SDK edit before they get an owner (repos/split.js) → hidden meanwhile,
+ * else two people could open the same one. Still no owner after 10 min (kept shared / sharing down) → shown to all.
+ */
+const HOLD_MS = 10 * 60_000;
 const memberStage = (envIds) =>
-  envIds?.member ? [{ $match: { $or: [{ assignee: null }, { assignee: envIds.member }] } }] : [];
+  envIds?.member
+    ? [
+        {
+          $match: {
+            $or: [
+              { assignee: envIds.member },
+              { assignee: null, firstId: { $not: { $gte: ObjectId.createFromTime(Math.floor((Date.now() - HOLD_MS) / 1000)) } } },
+            ],
+          },
+        },
+      ]
+    : [];
 
 async function assertCanAccess(userId, envId) {
   if (!(await allowedEnvIds(userId)).includes(envId)) {
@@ -370,6 +386,7 @@ function tsStages(envIds, { from, to } = {}) {
         _id: ROW_KEY,
         ts: { $max: '$timestamp' },
         envAny: { $first: '$env_id' },
+        firstId: { $min: '$_id' },
         assignee: { $max: '$assigned_to' },
         latestScan: {
           $max: {
@@ -425,6 +442,7 @@ function rowStages(envIds, { from, to } = {}) {
         },
         editedBy: { $first: '$edited_by' },
         editedAt: { $first: '$edited_at' },
+        firstId: { $min: '$_id' },
         assignee: { $max: '$assigned_to' },
         version: { $first: '$annotation_version' },
         history: { $first: '$annotation_history' },
@@ -461,7 +479,7 @@ function rowStages(envIds, { from, to } = {}) {
     { $addFields: { cur: { $mergeObjects: ['$sdk', { $ifNull: ['$sr.dashboard_edited_values', {}] }] } } },
     {
       $project: {
-        ts: 1, img: 1, version: 1, history: 1, images: 1, assignee: 1, scanId: 1, env: 1, recaptured: 1,
+        ts: 1, img: 1, version: 1, history: 1, images: 1, srImages: { $ifNull: ['$sr.best_images', null] }, assignee: 1, scanId: 1, env: 1, recaptured: 1,
         scan: IS_SCAN,
         noResult: { $and: [IS_SCAN, { $eq: [{ $type: '$sr' }, 'missing'] }] },
         // Scans: edited_by = dashboard user id (SDK edits leave it unset); time = updated_at once edited.
@@ -553,18 +571,8 @@ function rowStages(envIds, { from, to } = {}) {
   ];
 }
 
-/** Hidden search words (not shown in UI): typed in search → filter instead of text match. */
-const HIDDEN_SEARCH = {
-  grnupdated: 'grnUpdated',
-  sdkedited: 'sdkEdited',
-  autoapprove: 'autoApproved',
-  autoapproved: 'autoApproved',
-};
-
 function searchStage(q) {
   if (!q) return [];
-  const hidden = HIDDEN_SEARCH[q.toLowerCase().replace(/[\s_-]+/g, '')];
-  if (hidden) return [{ $match: { [hidden]: true } }];
   const re = new RegExp(escapeRe(q), 'i');
   return [{ $match: { $or: [{ batch: re }, { ean: re }, { _id: re }, { env: re }] } }];
 }
@@ -590,6 +598,10 @@ async function filteredRows(f, user) {
     ...searchStage(f.q),
     ...drillStage(f),
     ...(f.grnEdited ? [{ $match: { grnEdited: true } }] : []),
+    // Filters button.
+    ...(f.sdkEdited ? [{ $match: { sdkEdited: true } }] : []),
+    ...(f.grnUpdated ? [{ $match: { grnUpdated: true } }] : []),
+    ...(f.autoApproved ? [{ $match: { autoApproved: true } }] : []),
     ...(f.approved ? [{ $match: { approved: true } }] : []),
   ];
 }
@@ -630,6 +642,12 @@ const imagesOf = (list) =>
   (Array.isArray(list) ? list : [])
     .filter((i) => i && typeof i.url === 'string' && i.url)
     .map((i) => ({ url: i.url, fields: Array.isArray(i.fields) ? i.fields.map(String) : [] }));
+
+/** Photos of a scan: session_results.best_images first; none there → metadata.best_images (older scans). */
+const scanImages = (r) => {
+  const own = imagesOf(r.srImages);
+  return own.length ? own : imagesOf(r.images);
+};
 
 let auditIndexReady = false;
 
@@ -681,7 +699,7 @@ function marks(final, src) {
 function toDto(r, names) {
   const ts = iso(r.ts)?.toISOString() ?? new Date(0).toISOString();
   const ean = r.ean != null ? String(r.ean) : '';
-  const images = r.scan ? imagesOf(r.images) : null;
+  const images = r.scan ? scanImages(r) : null;
   const editedBy = r.scan && r.editedBy != null ? (names?.get(String(r.editedBy)) ?? String(r.editedBy)) : r.editedBy;
   const edited = !!(r.scan && iso(r.editedAt));
   const ref = images ? images[0]?.url : r.img;
@@ -764,6 +782,29 @@ async function getRaw(key) {
     .aggregate([{ $match: { $or: [{ request_id: key }, { env_id: key }] } }, ...rowStages(), { $match: { _id: key } }])
     .toArray();
   return row ?? null;
+}
+
+/**
+ * For the split team (repos/split.js): row key → { sdk, done }. sdk = same rule as the "SDK edited" filter.
+ * done = someone already worked on it (approved or edited in the dashboard).
+ */
+export async function splitFacts(keys) {
+  const out = new Map();
+  for (let i = 0; i < keys.length; i += 500) {
+    const part = keys.slice(i, i + 500);
+    const rows = await col('metadata')
+      .aggregate(
+        [
+          { $match: { $or: [{ request_id: { $in: part } }, { env_id: { $in: part }, request_id: { $in: [null, ''] } }] } },
+          ...rowStages(),
+          { $project: { sdkEdited: 1, approved: 1, dashEdited: 1, editedBy: 1 } },
+        ],
+        { allowDiskUse: true },
+      )
+      .toArray();
+    for (const r of rows) out.set(String(r._id), { sdk: !!r.sdkEdited, done: !!(r.approved || r.dashEdited || r.editedBy != null) });
+  }
+  return out;
 }
 
 async function getRow(key) {
@@ -1439,6 +1480,23 @@ export const mongoRepo = {
       return docs.map(liveDoc);
     },
 
+    /**
+     * Captures that waited for the SDK edit and then got an owner (or were swapped) since `sinceMs`
+     * → events for that owner only (`to`). Retakes get their owner at once and are announced the normal way.
+     */
+    async assignedSince(sinceMs) {
+      const docs = await col('metadata')
+        .find(
+          { assigned_at: { $gte: new Date(sinceMs) }, assigned_by: 'auto' },
+          { projection: { ...LIVE_PROJECTION, assigned_to: 1, assigned_at: 1 } },
+        )
+        .limit(1000)
+        .toArray();
+      return docs
+        .filter((d) => d._id instanceof ObjectId && d.assigned_at - d._id.getTimestamp() > 90_000)
+        .map((d) => ({ ...liveDoc(d), to: String(d.assigned_to) }));
+    },
+
     /** env_id → access keys ["client:<key>"] ('' = no client). Missing env = not in map. */
     async storesOf(envIds) {
       const map = new Map();
@@ -1506,8 +1564,10 @@ export const mongoRepo = {
 
     /** Events this user may see (same client scope as lists). Throws 401 if account inactive. */
     async visibleTo(user, events) {
-      const { clientKeys, member, envSet } = await scope(user.id);
-      if (member) return events.filter((e) => envSet.has(e.env)); // split team: shared old + own
+      const { clientKeys, member, envSet, own } = await scope(user.id);
+      // Split team: shared old + own. New capture without an owner yet (ts = capture event, not an edit) → told later (`to`).
+      if (member) return events.filter((e) => (e.to ? e.to === String(user.id) : envSet.has(e.env) && (!e.ts || own.has(e.env))));
+      events = events.filter((e) => !e.to);
       if (!clientKeys) return events; // super admin
       return events.filter((e) => e.stores.some((k) => k.startsWith('client:') && clientKeys.has(k.slice(7))));
     },
@@ -1826,7 +1886,7 @@ export const mongoRepo = {
             { $sort: { ts: 1, _id: 1 } },
             {
               $project: {
-                ts: 1, img: 1, images: 1, scanId: 1, scan: 1, sdkEdited: 1, dashEdited: 1, grnEdited: 1, grnRaw: 1,
+                ts: 1, img: 1, images: 1, srImages: 1, streamUrl: 1, scanId: 1, scan: 1, sdkEdited: 1, dashEdited: 1, grnEdited: 1, grnRaw: 1,
                 mrp: 1, mfg: 1, exp: 1, batch: 1, pMrp: 1, pMfg: 1, pExp: 1, pBatch: 1, sMrp: 1, sMfg: 1, sExp: 1, sBatch: 1,
               },
             },
@@ -1852,13 +1912,14 @@ export const mongoRepo = {
       return rows.map((r) => {
         const captured = metaOf({ mrp: r.pMrp, mfg: r.pMfg, exp: r.pExp, batch: r.pBatch });
         const sdk = r.scan ? metaOf({ mrp: r.sMrp, mfg: r.sMfg, exp: r.sExp, batch: r.sBatch }) : captured;
-        const photo = r.scan ? imagesOf(r.images)[0]?.url : r.img;
+        const photo = r.scan ? scanImages(r)[0]?.url : r.img;
         return {
           id: String(r._id),
           requestId: (r.scanId && reqOf.get(String(r.scanId))) || null,
           storeCode: (r.scanId && storeOf.get(String(r.scanId))) || null,
           capturedAt: iso(r.ts)?.toISOString() ?? null,
           photo: photo || null,
+          stream: r.scan && r.streamUrl ? String(r.streamUrl) : null, // video only → a frame is used
           grnEdited: !!r.grnEdited,
           captured,
           grn: grnMeta(r.grnRaw),

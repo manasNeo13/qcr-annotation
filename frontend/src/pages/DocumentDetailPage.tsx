@@ -308,7 +308,9 @@ function DocumentDetail({ id }: { id: string }) {
   const frames = doc?.stream?.frames;
   const hasVideo = !!frames?.length;
   const [mode, setMode] = useState<'video' | 'images'>(() => navState?.mode ?? 'video');
-  const media = hasVideo ? mode : 'images';
+  // Newer scans: video only → no video / photos switch.
+  const canSwitch = hasVideo && !!doc?.imageUrl;
+  const media = hasVideo && (mode === 'video' || !canSwitch) ? 'video' : 'images';
   // New scan without a saved result → nothing to edit.
   const canEdit = canEditCaptures && !doc?.noResult;
 
@@ -461,7 +463,7 @@ function DocumentDetail({ id }: { id: string }) {
       } else if (e.key === ' ' && media === 'video' && !t.closest('button, a, [role=button], [role=slider]')) {
         e.preventDefault();
         player.current?.toggle();
-      } else if (k === 'v' && hasVideo) setMode((m) => (m === 'video' ? 'images' : 'video'));
+      } else if (k === 'v' && canSwitch) setMode((m) => (m === 'video' ? 'images' : 'video'));
       else if (k === 'm') setOpen((o) => ({ ...o, meta: !o.meta }));
       else if (k === 'g' && doc?.grnData) setOpen((o) => ({ ...o, grn: !o.grn }));
       else if (e.key === 'Escape') back();
@@ -469,7 +471,7 @@ function DocumentDetail({ id }: { id: string }) {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [go, nav?.prevId, nav?.nextId, submit, back, canEdit, doc, media, hasVideo]);
+  }, [go, nav?.prevId, nav?.nextId, submit, back, canEdit, doc, media, canSwitch]);
 
   const setVal = (k: Key) => (e: { target: { value: string } }) => {
     setSent(false);
@@ -830,7 +832,7 @@ function DocumentDetail({ id }: { id: string }) {
             <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, ml: 'auto' }}>
             {/* Photo zoom + full screen (ImageViewer puts its buttons here). */}
             <Box ref={setPhotoTools} sx={{ display: 'flex', alignItems: 'center', gap: 0.5, '&:empty': { display: 'none' } }} />
-            {hasVideo && (
+            {canSwitch && (
               <ToggleButtonGroup
                 size="small"
                 exclusive

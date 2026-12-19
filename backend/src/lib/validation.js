@@ -61,6 +61,10 @@ const listBase = z.object({
   batch: z.string().trim().max(100).optional(),
   // GRN filter: show only captures with client-submitted changed data.
   grnEdited: z.string().optional().transform((v) => v === 'true' || v === '1'),
+  // Filters button: SDK changed a value / GRN uploaded / approved automatically.
+  sdkEdited: z.string().optional().transform((v) => v === 'true' || v === '1'),
+  grnUpdated: z.string().optional().transform((v) => v === 'true' || v === '1'),
+  autoApproved: z.string().optional().transform((v) => v === 'true' || v === '1'),
   // Approved filter: only captures approved (Model / GRN / edited).
   approved: z.string().optional().transform((v) => v === 'true' || v === '1'),
 });
