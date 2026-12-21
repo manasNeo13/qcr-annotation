@@ -2,7 +2,7 @@
  * Stream pipeline "video": the capture's frames (few, ~8) flipped at 3.5–5 frames a second, looping.
  * Plays once the first 4 frames load; the rest join while it plays (max 100 from the server). Space = play / pause.
  */
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useState } from 'react';
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useState, type ReactNode } from 'react';
 import {
   Box,
   CircularProgress,
@@ -45,15 +45,21 @@ type St = 'wait' | 'ok' | 'bad';
 /** Start playing once this many frames (from the start) have loaded; the rest join while it plays. */
 const START_AFTER = 4;
 
-const StreamPlayer = forwardRef<StreamPlayerHandle, { frames: string[]; alt: string; height: object }>(function StreamPlayer(
-  { frames, alt, height },
-  ref,
-) {
+/**
+ * full / onFullChange: optional controlled full screen (stays open across captures).
+ * fullFooter: shown under the video in full screen (your reading + prev/next).
+ */
+const StreamPlayer = forwardRef<
+  StreamPlayerHandle,
+  { frames: string[]; alt: string; height: object; full?: boolean; onFullChange?: (v: boolean) => void; fullFooter?: ReactNode }
+>(function StreamPlayer({ frames, alt, height, full: fullProp, onFullChange, fullFooter }, ref) {
   const [st, setSt] = useState<St[]>(() => frames.map(() => 'wait'));
   const [idx, setIdx] = useState(0);
   const [playing, setPlaying] = useState(() => !reducedMotion());
   const [fps, setFpsState] = useState(readFps);
-  const [full, setFull] = useState(false);
+  const [fullOwn, setFullOwn] = useState(false);
+  const full = onFullChange ? !!fullProp : fullOwn;
+  const setFull = onFullChange ?? setFullOwn;
 
   // Frames finished in order from the start (loaded or failed) → only those play, so no jumps.
   let head = 0;
@@ -265,9 +271,15 @@ const StreamPlayer = forwardRef<StreamPlayerHandle, { frames: string[]; alt: str
   return (
     <>
       {!full && stage(height)}
-      <Dialog fullScreen open={full} onClose={() => setFull(false)} slotProps={{ paper: { sx: { bgcolor: STAGE } } }}>
-        <Box sx={{ position: 'relative', height: '100dvh' }}>
-          {stage({ xs: '100dvh' }, true)}
+      <Dialog
+        fullScreen
+        open={full}
+        onClose={() => setFull(false)}
+        transitionDuration={onFullChange ? 0 : undefined}
+        slotProps={{ paper: { 'data-viewer-full': '', sx: { bgcolor: STAGE, display: 'flex', flexDirection: 'column' } } as object }}
+      >
+        <Box sx={{ position: 'relative', flex: 1, minHeight: 0 }}>
+          {stage({ xs: '100%' }, true)}
           <Tooltip title="Close (Esc)">
             <IconButton
               aria-label="Close full screen"
@@ -278,6 +290,9 @@ const StreamPlayer = forwardRef<StreamPlayerHandle, { frames: string[]; alt: str
             </IconButton>
           </Tooltip>
         </Box>
+        {fullFooter && (
+          <Box sx={{ flexShrink: 0, bgcolor: '#fff', maxHeight: '45dvh', overflowY: 'auto' }}>{fullFooter}</Box>
+        )}
       </Dialog>
     </>
   );

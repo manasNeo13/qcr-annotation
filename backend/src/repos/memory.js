@@ -58,6 +58,9 @@ export const memoryRepo = {
       return events;
     },
     onAnnounced() {},
+    async assignedSince() {
+      return [];
+    },
     async prints() {
       return [];
     },

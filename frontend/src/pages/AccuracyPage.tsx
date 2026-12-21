@@ -500,7 +500,7 @@ export default function AccuracyPage() {
 
   // Detail page: prev/next walks approved captures in this range; Back returns here.
   const open = (id: string) => {
-    const qs = carryParams(params, ['q', 'status', 'changed', 'editor', 'day', 'grnEdited'], { approved: '1', src: 'accuracy' });
+    const qs = carryParams(params, ['q', 'status', 'changed', 'editor', 'day', 'grnEdited', 'sdkEdited', 'grnUpdated', 'autoApproved', 'invalid'], { approved: '1', src: 'accuracy' });
     navigate(`/documents/${encodeURIComponent(id)}?${qs}`);
   };
   // Client groups only help when more than one client is in the report.
@@ -580,6 +580,7 @@ export default function AccuracyPage() {
             <Typography sx={{ fontSize: 13, color: colors.muted, mt: 0.5, maxWidth: 980 }}>
               {data.approved} of {data.total} {poolName(data)} captures approved · captured {when}
               {data.approved < data.total ? ' — partial results, will change as more captures get approved' : ''}.
+              {data.invalidSkipped ? ` ${data.invalidSkipped.toLocaleString('en-IN')} marked invalid, left out.` : ''}
             </Typography>
             {!!data.autoIncluded && (
               <Chip

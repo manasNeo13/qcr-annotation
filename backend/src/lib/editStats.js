@@ -60,6 +60,7 @@ function fieldsByEditor(list) {
  * Returns null (no match) or { original, changed, editors }.
  */
 export function editMatch(doc, { changed, editor }) {
+  if (doc.invalid) return null; // image invalid → not in edit stats
   const hit = (keys) => (changed === 'any' ? keys.length > 0 : keys.includes(changed));
   const original = doc.history?.[0]?.metadata ?? doc.metadata;
   const fields = diffFields(original, doc.metadata);
@@ -86,11 +87,13 @@ export function editedPage(docs, { changed, editor, status = 'all', page = 1, pa
 }
 
 /**
- * docs → { total, changed, bySource, byDay, annotators, rows? }.
+ * docs → { total, invalid, changed, bySource, byDay, annotators, rows? }.
+ * Images marked invalid are left out of everything (total too); `invalid` = how many were left out.
  * bySource.{dashboard,sdk}[field] = images where that source changed the field (any save; revert still counts).
  * annotators[].changed = images where THEY changed a field (a later revert still counts).
  */
-export function computeEditStats(docs, { detail = false } = {}) {
+export function computeEditStats(all, { detail = false } = {}) {
+  const docs = all.filter((d) => !d.invalid);
   const changed = zero();
   const bySource = { dashboard: zero(), sdk: zero() };
   const days = new Map();
@@ -149,6 +152,7 @@ export function computeEditStats(docs, { detail = false } = {}) {
 
   return {
     total: docs.length,
+    invalid: all.length - docs.length,
     changed,
     bySource,
     byDay: [...days.values()].sort((a, b) => a.date.localeCompare(b.date)),

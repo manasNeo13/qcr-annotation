@@ -32,6 +32,7 @@ import type {
   StatsFilter,
   UploadResult,
   ApproveSource,
+  InvalidReason,
   AccuracyReport,
   AlertsResponse,
   AccuracyView,
@@ -122,6 +123,13 @@ const real = {
     request<DocumentItem>(`/documents/${encodeURIComponent(id)}/approve`, {
       method: 'POST',
       body: JSON.stringify({ source }),
+    }),
+
+  /** Mark (reason optional) / unmark "Image invalid". */
+  setInvalid: (id: string, invalid: boolean, reason?: InvalidReason) =>
+    request<DocumentItem>(`/documents/${encodeURIComponent(id)}/invalid`, {
+      method: 'POST',
+      body: JSON.stringify({ invalid, ...(reason ? { reason } : {}) }),
     }),
 
   uploadClientRevalidateData: (file: File) => {

@@ -1,36 +1,26 @@
 import { z } from 'zod';
-import { todayISO, toISODate } from './status.js';
+import { toISODate } from './status.js';
 
 const ISO = /^\d{4}-\d{2}-\d{2}$/;
 const isDate = (v) => ISO.test(v) && !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) && toISODate(new Date(`${v}T00:00:00Z`)) === v;
 
-// Mirrors frontend utils/validation.ts (MRP arrives as number here).
-// Every field optional: photo may not show it → '' (dates/batch) or null (MRP) = "not on image".
+// Mirrors frontend utils/validation.ts. Few rules (photo can be odd / misprinted):
+// dates = any real date, batch = free text, MRP = any number. '' / null = "not on image".
 const blank = (schema) => z.union([z.literal(''), schema]);
 export const metadataSchema = z
   .object({
-    mfgDate: blank(z.string().refine(isDate, 'Enter a valid date').refine((v) => v <= todayISO(), 'Cannot be in the future')),
+    mfgDate: blank(z.string().refine(isDate, 'Enter a valid date')),
     expiryDate: blank(z.string().refine(isDate, 'Enter a valid date')),
-    batchNumber: z
-      .string()
-      .trim()
-      .max(30, 'Max 30 characters')
-      .regex(/^[A-Za-z0-9 .\-/]*$/, 'Letters, numbers, space, . - / only')
-      .transform((v) => v.toUpperCase()),
-    mrp: z
-      .number()
-      .positive('Must be greater than 0')
-      .max(1_000_000, 'Amount too large')
-      .refine((v) => Math.abs(v * 100 - Math.round(v * 100)) < 1e-6, 'Max 2 decimals')
-      .nullable(),
+    batchNumber: z.string().trim().max(100, 'Max 100 characters'),
+    mrp: z.number().finite('Enter a number').min(0, 'Cannot be negative').max(10_000_000, 'Amount too large').nullable(),
   })
-  .strict()
-  .refine((d) => !d.mfgDate || !d.expiryDate || d.expiryDate > d.mfgDate, {
-    path: ['expiryDate'],
-    message: 'Expiry must be after manufacturing date',
-  });
+  .strict();
 
 export const updateBodySchema = z.object({ metadata: metadataSchema }).strict();
+
+/** Image invalid (bad photo / not for this project). invalid false = undo. Reason optional. */
+export const INVALID_REASONS = ['bad_photo', 'blurred', 'low_light'];
+export const invalidBodySchema = z.object({ invalid: z.boolean(), reason: z.enum(INVALID_REASONS).nullish() }).strict();
 
 export const loginSchema = z.object({
   email: z.string().trim().toLowerCase().email('Enter a valid email'),
@@ -75,6 +65,12 @@ const listBase = z.object({
   batch: z.string().trim().max(100).optional(),
   // GRN filter: show only captures with client-submitted changed data.
   grnEdited: z.string().optional().transform((v) => v === 'true' || v === '1'),
+  // Filters button: SDK changed a value / GRN uploaded / approved automatically.
+  sdkEdited: z.string().optional().transform((v) => v === 'true' || v === '1'),
+  grnUpdated: z.string().optional().transform((v) => v === 'true' || v === '1'),
+  autoApproved: z.string().optional().transform((v) => v === 'true' || v === '1'),
+  // Marked "Image invalid" by a person.
+  invalid: z.string().optional().transform((v) => v === 'true' || v === '1'),
   // Approved filter: only captures approved (Model / GRN / edited).
   approved: z.string().optional().transform((v) => v === 'true' || v === '1'),
 });

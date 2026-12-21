@@ -4,30 +4,18 @@ import { z } from 'zod';
 const ISO = /^\d{4}-\d{2}-\d{2}$/;
 const isDate = (v: string) => ISO.test(v) && dayjs(v).isValid();
 
-// Every field optional: photo may not show it → leave blank.
-export const metadataSchema = z
-  .object({
-    mfgDate: z
-      .string()
-      .refine((v) => !v || isDate(v), 'Enter a valid date')
-      .refine((v) => !v || !dayjs(v).isAfter(dayjs(), 'day'), 'Cannot be in the future'),
-    expiryDate: z.string().refine((v) => !v || isDate(v), 'Enter a valid date'),
-    batchNumber: z
-      .string()
-      .trim()
-      .max(30, 'Max 30 characters')
-      .regex(/^[A-Za-z0-9 .\-/]*$/, 'Letters, numbers, space, . - / only'),
-    mrp: z
-      .string()
-      .trim()
-      .refine((v) => !v || /^\d+(\.\d{1,2})?$/.test(v), 'Enter a valid amount (max 2 decimals)')
-      .refine((v) => !v || Number(v) > 0, 'Must be greater than 0')
-      .refine((v) => !v || Number(v) <= 1_000_000, 'Amount too large'),
-  })
-  .refine(
-    (d) => !isDate(d.mfgDate) || !isDate(d.expiryDate) || dayjs(d.expiryDate).isAfter(dayjs(d.mfgDate), 'day'),
-    { path: ['expiryDate'], message: 'Expiry must be after manufacturing date' },
-  );
+// Every field optional: photo may not show it → blank. Annotator may type anything
+// (odd / misprinted labels): dates = any real date, batch = free text, MRP = any number. Mirrors backend lib/validation.js.
+export const metadataSchema = z.object({
+  mfgDate: z.string().refine((v) => !v || isDate(v), 'Enter a valid date'),
+  expiryDate: z.string().refine((v) => !v || isDate(v), 'Enter a valid date'),
+  batchNumber: z.string().trim().max(100, 'Max 100 characters'),
+  mrp: z
+    .string()
+    .trim()
+    .refine((v) => !v || /^\d+(\.\d+)?$/.test(v), 'Numbers only')
+    .refine((v) => !v || Number(v) <= 10_000_000, 'Amount too large'),
+});
 
 export type MetadataFormValues = z.infer<typeof metadataSchema>;
 

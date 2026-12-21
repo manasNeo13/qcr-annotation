@@ -3,7 +3,7 @@
  * Metadata and GRN Data hidden on the right until opened, so the reader types what they see first.
  * Old captures without a stream → photos only.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Link as RouterLink, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import toast from 'react-hot-toast';
@@ -18,6 +18,8 @@ import {
   DialogTitle,
   IconButton,
   InputAdornment,
+  Menu,
+  MenuItem,
   Paper,
   Skeleton,
   TextField,
@@ -34,6 +36,8 @@ import ArrowForwardIcon from '@mui/icons-material/ArrowForward';
 import KeyboardIcon from '@mui/icons-material/KeyboardOutlined';
 import VideocamIcon from '@mui/icons-material/VideocamOutlined';
 import PhotoIcon from '@mui/icons-material/PhotoLibraryOutlined';
+import BlockIcon from '@mui/icons-material/Block';
+import InvalidIcon from '@mui/icons-material/HideImageOutlined';
 import { api } from '../api';
 import { useAuth } from '../auth/AuthContext';
 import { useAccess } from '../auth/useAccess';
@@ -43,12 +47,14 @@ import ImageViewer from '../components/ImageViewer';
 import RevealPanel, { type RevealRow } from '../components/RevealPanel';
 import StatusChip from '../components/StatusChip';
 import RecapturedTag from '../components/RecapturedTag';
+import InvalidTag from '../components/InvalidTag';
 import StreamPlayer, { type StreamPlayerHandle } from '../components/StreamPlayer';
 import PageBreadcrumbs, { type Crumb } from '../components/PageBreadcrumbs';
 import { accuracyPath, readDay, readFilter, statsPath } from '../hooks/useListState';
-import type { ApproveSource, DocMetadata, DocumentItem } from '../types';
+import type { DocMetadata, DocumentItem, InvalidReason } from '../types';
 import { annotationPath, batchLabel, eanLabel } from '../utils/annotation';
 import { formatDate, formatDateTime, formatMRP } from '../utils/format';
+import { INVALID_REASONS } from '../utils/invalid';
 import { metadataSchema } from '../utils/validation';
 import { colors } from '../theme';
 
@@ -61,9 +67,7 @@ const SHORTCUTS: [string, string][] = [
   ['V', 'Switch video / photos'],
   ['Space', 'Play / pause video'],
   ['M / G', 'Show / hide Metadata / GRN Data'],
-  ['Enter', 'Approve metadata'],
-  ['Shift + Enter', 'Approve GRN data'],
-  [`${MOD} + S`, 'Submit values'],
+  [`${MOD} + S`, 'Submit values (approves them)'],
   [`${MOD} + Enter`, 'Submit values & next capture'],
   ['Esc', 'Leave the box · back to list'],
   ['?', 'Show shortcuts'],
@@ -74,11 +78,13 @@ const SHORTCUTS: [string, string][] = [
 type Key = 'mrp' | 'batch' | 'exp' | 'mfd';
 type Vals = Record<Key, string>;
 const EMPTY: Vals = { mrp: '', batch: '', exp: '', mfd: '' };
+/** Box ticked "Blank" = field not on photo → saved empty (even if metadata has a value). */
+const NO_BLANKS: Record<Key, boolean> = { mrp: false, batch: false, exp: false, mfd: false };
 const FIELDS: { key: Key; label: string; meta: keyof DocMetadata }[] = [
   { key: 'mrp', label: 'MRP', meta: 'mrp' },
   { key: 'batch', label: 'Batch number', meta: 'batchNumber' },
-  { key: 'exp', label: 'Expiry date', meta: 'expiryDate' },
   { key: 'mfd', label: 'Manufacturing date', meta: 'mfgDate' },
+  { key: 'exp', label: 'Expiry date', meta: 'expiryDate' },
 ];
 
 /** Same meaning? MRP ±0.01, batch ignores spaces/case, dates by day. */
@@ -137,32 +143,6 @@ function ShortcutsDialog({ open, onClose }: { open: boolean; onClose: () => void
   );
 }
 
-function Field({ label, value, mono }: { label: string; value: string; mono?: boolean }) {
-  return (
-    <Box
-      sx={{
-        p: 1.5,
-        borderRadius: '8px',
-        bgcolor: colors.surface2,
-        border: `1px solid ${colors.border}`,
-        minWidth: 0,
-      }}
-    >
-      <Typography sx={{ fontSize: 13.5, fontWeight: 600, color: colors.muted }}>{label}</Typography>
-      <Typography
-        sx={{
-          fontSize: 17,
-          fontWeight: 600,
-          color: colors.textDark,
-          wordBreak: 'break-word',
-          fontFamily: mono ? 'ui-monospace, monospace' : undefined,
-        }}
-      >
-        {value}
-      </Typography>
-    </Box>
-  );
-}
 
 /**
  * "No. 501 / 2,000" — click and type a number to jump there.
@@ -310,13 +290,14 @@ function DocumentDetail({ id }: { id: string }) {
 
   // Typed reading + which hidden panels are open.
   const [vals, setVals] = useState<Vals>(EMPTY);
+  const [blanks, setBlanks] = useState<Record<Key, boolean>>(NO_BLANKS);
   const [errs, setErrs] = useState<Partial<Record<Key, string>>>({});
   const [open, setOpen] = useState({ meta: false, grn: false });
   const [sent, setSent] = useState(false);
   const firstRef = useRef<HTMLInputElement>(null);
   const afterSave = useRef<'next' | null>(null);
   const player = useRef<StreamPlayerHandle>(null);
-  const filled = FIELDS.filter((f) => vals[f.key].trim()).length;
+  const filled = FIELDS.filter((f) => blanks[f.key] || vals[f.key].trim()).length;
   const dirty = filled > 0 && !sent;
 
   const {
@@ -332,10 +313,11 @@ function DocumentDetail({ id }: { id: string }) {
   const frames = doc?.stream?.frames;
   const hasVideo = !!frames?.length;
   const [mode, setMode] = useState<'video' | 'images'>(() => navState?.mode ?? 'video');
-  const media = hasVideo ? mode : 'images';
+  // Newer scans: video only → no video / photos switch.
+  const canSwitch = hasVideo && !!doc?.imageUrl;
+  const media = hasVideo && (mode === 'video' || !canSwitch) ? 'video' : 'images';
   // New scan without a saved result → nothing to edit.
   const canEdit = canEditCaptures && !doc?.noResult;
-  const canApprove = canEdit && !dirty;
 
   // "Submit & next" → cursor straight into the first box.
   const loaded = !!doc;
@@ -367,7 +349,7 @@ function DocumentDetail({ id }: { id: string }) {
       qc.invalidateQueries({ queryKey: ['edit-stats'] });
       setSent(true);
       setOpen({ meta: true, grn: true }); // compare what was typed
-      toast.success('Values saved');
+      toast.success(updated.approval?.source === 'typed' && !updated.approval.stale ? 'Saved & approved' : 'Values saved');
       const next = navRef.current?.nextId;
       if (afterSave.current === 'next' && next) openCapture(next, true);
       afterSave.current = null;
@@ -378,17 +360,28 @@ function DocumentDetail({ id }: { id: string }) {
     },
   });
 
-  const approveMut = useMutation({
-    mutationFn: (source: ApproveSource) => api.approveDocument(id, source),
-    onSuccess: (updated: DocumentItem) => {
+  // "Image invalid": left out of edit stats + accuracy. Marked → next capture; undo stays here.
+  const [invalidMenu, setInvalidMenu] = useState<HTMLElement | null>(null);
+  const invalidMutation = useMutation({
+    mutationFn: (v: { invalid: boolean; reason?: InvalidReason }) => api.setInvalid(id, v.invalid, v.reason),
+    onSuccess: (updated: DocumentItem, v) => {
       qc.setQueryData(['document', id], updated);
-      qc.invalidateQueries({ queryKey: ['documents'] });
-      qc.invalidateQueries({ queryKey: ['groups'] });
-      qc.invalidateQueries({ queryKey: ['edit-stats'] });
-      toast.success(updated.approval?.source === 'auto' ? 'Approved — values match GRN' : 'Approved');
+      for (const k of ['documents', 'groups', 'edit-stats', 'accuracy']) qc.invalidateQueries({ queryKey: [k] });
+      toast.success(v.invalid ? 'Marked invalid' : 'Image is valid again');
+      if (!v.invalid) return;
+      setVals(EMPTY);
+      setBlanks(NO_BLANKS);
+      setErrs({});
+      const next = navRef.current?.nextId;
+      if (next) openCapture(next, true);
     },
-    onError: (e: Error) => toast.error(e.message || 'Approve failed'),
+    onError: (e: Error) => toast.error(e.message || 'Could not save'),
   });
+  const markInvalid = (reason?: InvalidReason) => {
+    setInvalidMenu(null);
+    invalidMutation.mutate({ invalid: true, reason });
+  };
+  const busy = mutation.isPending || invalidMutation.isPending;
 
   // No placeholder: previous capture's prev/next must never drive this one (caused skips 2 → 4).
   const { data: nav } = useQuery({
@@ -419,23 +412,28 @@ function DocumentDetail({ id }: { id: string }) {
     [dirty, openCapture],
   );
 
-  /** Typed boxes over current values (empty box keeps current) → same checks as the old edit form → save. */
+  /** All 4 boxes needed (value or "Blank") → light checks → save. GRN captures: backend approves the reading. */
   const submit = useCallback(
     (next: boolean) => {
-      if (!doc || mutation.isPending || !canEdit) return;
+      if (!doc || busy || !canEdit) return;
+      if (doc.invalid) {
+        if (next && nav?.nextId) openCapture(nav.nextId, true);
+        return;
+      }
       if (!filled) {
         if (next && nav?.nextId) return openCapture(nav.nextId, true);
-        toast.error('Type at least one value to submit');
+        toast.error('Fill all 4 boxes — type a value or press ⦸ for blank');
         firstRef.current?.focus();
         return;
       }
-      const m = doc.metadata;
-      const form = {
-        mfgDate: vals.mfd || m.mfgDate || '',
-        expiryDate: vals.exp || m.expiryDate || '',
-        batchNumber: vals.batch.trim() || m.batchNumber || '',
-        mrp: vals.mrp.trim() || (m.mrp == null ? '' : String(m.mrp)),
-      };
+      const missing = FIELDS.filter((f) => !blanks[f.key] && !vals[f.key].trim());
+      if (missing.length) {
+        setErrs(Object.fromEntries(missing.map((f) => [f.key, 'Type a value or press ⦸ for blank'])));
+        toast.error(`Fill all 4 boxes — ${missing.map((f) => f.label).join(', ')} still empty`);
+        return;
+      }
+      const pick = (k: Key) => (blanks[k] ? '' : vals[k].trim());
+      const form = { mfgDate: pick('mfd'), expiryDate: pick('exp'), batchNumber: pick('batch'), mrp: pick('mrp') };
       const res = metadataSchema.safeParse(form);
       if (!res.success) {
         const e: Partial<Record<Key, string>> = {};
@@ -454,17 +452,11 @@ function DocumentDetail({ id }: { id: string }) {
         batchNumber: form.batchNumber.trim().toUpperCase(),
         mrp: form.mrp.trim() ? Math.round(Number(form.mrp) * 100) / 100 : null,
       };
-      if (FIELDS.every((f) => same(f.key, metaVal(m, f.key), meta[f.meta]))) {
-        setSent(true);
-        setOpen({ meta: true, grn: true });
-        toast.success('Same as current values — nothing to save');
-        if (next && nav?.nextId) openCapture(nav.nextId, true);
-        return;
-      }
+      // Always sent, even when equal to current values: submitting approves the reading.
       afterSave.current = next ? 'next' : null;
       mutation.mutate(meta);
     },
-    [doc, mutation, canEdit, filled, vals, nav?.nextId, openCapture],
+    [doc, mutation, busy, canEdit, filled, vals, blanks, nav?.nextId, openCapture],
   );
 
   const back = useCallback(() => {
@@ -477,6 +469,7 @@ function DocumentDetail({ id }: { id: string }) {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement;
       if (t.closest('[role=dialog]') && !t.closest('[data-viewer-full]')) return;
+      if (t.closest('[role=menu]')) return; // "Image invalid" menu handles its own keys
       const mod = e.ctrlKey || e.metaKey;
       if (fullRef.current && e.key === 'Escape') return; // full screen closes itself
       if (mod && e.key.toLowerCase() === 's') {
@@ -503,30 +496,58 @@ function DocumentDetail({ id }: { id: string }) {
       } else if (e.key === ' ' && media === 'video' && !t.closest('button, a, [role=button], [role=slider]')) {
         e.preventDefault();
         player.current?.toggle();
-      } else if (k === 'v' && hasVideo) setMode((m) => (m === 'video' ? 'images' : 'video'));
+      } else if (k === 'v' && canSwitch) setMode((m) => (m === 'video' ? 'images' : 'video'));
       else if (k === 'm') setOpen((o) => ({ ...o, meta: !o.meta }));
       else if (k === 'g' && doc?.grnData) setOpen((o) => ({ ...o, grn: !o.grn }));
       else if (e.key === 'Escape') back();
       else if (e.key === '?') setHelp(true);
-      else if (e.key === 'Enter' && !e.repeat && !t.closest('button, a, [role=button], [role=link]')) {
-        // Enter → approve metadata, Shift + Enter → approve GRN (same rules as the buttons).
-        if (!doc || !doc.images || !canApprove || approveMut.isPending) return;
-        e.preventDefault();
-        if (e.shiftKey) {
-          if (!doc.grnData) toast.error('No GRN data for this capture');
-          else if (!doc.grnStatus) approveMut.mutate('grn');
-        } else if (!doc.metadataStatus) approveMut.mutate('metadata');
-      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [go, nav?.prevId, nav?.nextId, submit, back, canEdit, doc, canApprove, approveMut, media, hasVideo]);
+  }, [go, nav?.prevId, nav?.nextId, submit, back, canEdit, doc, media, canSwitch]);
 
   const setVal = (k: Key) => (e: { target: { value: string } }) => {
     setSent(false);
     setErrs((x) => ({ ...x, [k]: undefined }));
     setVals((v) => ({ ...v, [k]: k === 'batch' ? e.target.value.toUpperCase() : e.target.value }));
   };
+  /** Tick / untick "Blank" (not on photo) for one box. */
+  const toggleBlank = (k: Key) => {
+    setSent(false);
+    setErrs((x) => ({ ...x, [k]: undefined }));
+    setVals((v) => ({ ...v, [k]: '' }));
+    setBlanks((b) => ({ ...b, [k]: !b[k] }));
+  };
+  /** Box props shared by the 4 boxes: Blank toggle at the end, read-only while blank. */
+  const boxProps = (k: Key, label: string, date = false) => ({
+    label,
+    required: true, // label gets * (form is noValidate: our own check)
+    type: date && !blanks[k] ? 'date' : 'text',
+    value: blanks[k] ? '' : vals[k],
+    placeholder: blanks[k] ? 'Blank — not on photo' : undefined,
+    onChange: setVal(k),
+    error: !!errs[k],
+    helperText: errs[k],
+    disabled: mutation.isPending,
+    sx: blanks[k] ? { '& .MuiOutlinedInput-root': { bgcolor: colors.surface2 } } : undefined,
+    endAdornment: (
+      <InputAdornment position="end">
+        <Tooltip title={blanks[k] ? 'Undo blank' : 'Save as blank (not on photo)'}>
+          <IconButton
+            size="small"
+            edge="end"
+            aria-label={`${label}: ${blanks[k] ? 'undo blank' : 'save as blank'}`}
+            aria-pressed={blanks[k]}
+            onClick={() => toggleBlank(k)}
+            disabled={mutation.isPending}
+            color={blanks[k] ? 'primary' : 'default'}
+          >
+            <BlockIcon fontSize="small" />
+          </IconButton>
+        </Tooltip>
+      </InputAdornment>
+    ),
+  });
 
   /** Hidden panel rows: value + tick / ! against what was typed. */
   const rowsOf = useMemo(
@@ -540,12 +561,12 @@ function DocumentDetail({ id }: { id: string }) {
             label,
             value: show(key, v),
             mono: key === 'batch',
-            match: typed ? same(key, typed, v) : null,
-            typedText: typed ? show(key, typed) : undefined,
+            match: blanks[key] ? same(key, '', v) : typed ? same(key, typed, v) : null,
+            typedText: blanks[key] ? 'Blank' : typed ? show(key, typed) : undefined,
             ...extra?.(key),
           };
         }),
-    [vals],
+    [vals, blanks],
   );
 
   const navBox = (
@@ -585,27 +606,217 @@ function DocumentDetail({ id }: { id: string }) {
     </Box>
   );
 
-  /** Full-screen photo bar: current values + prev/next. */
-  const fullBar = doc && (
-    <Box sx={{ px: { xs: 1.5, sm: 2 }, py: 1.5, display: 'flex', flexDirection: 'column', gap: 1.25 }}>
-      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap', justifyContent: 'space-between' }}>
-        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, minWidth: 0 }}>
-          <Typography variant="h5" component="h2" noWrap>
-            Metadata
-          </Typography>
-          <StatusChip status={doc.status} />
-        </Box>
-        {navBox}
+  /** Marked invalid → red note + undo instead of the boxes. */
+  const invalidNote = (nav2?: ReactNode) =>
+    doc?.invalid && (
+      <Box sx={{ mt: nav2 ? 0 : 2, display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+        <Alert
+          severity="error"
+          icon={<InvalidIcon fontSize="inherit" />}
+          sx={{ flex: '1 1 320px' }}
+          action={
+            canEdit ? (
+              <Button color="inherit" size="small" disabled={busy} onClick={() => invalidMutation.mutate({ invalid: false })}>
+                Undo
+              </Button>
+            ) : undefined
+          }
+        >
+          <b>Image invalid</b>
+          {doc.invalid.reason ? ` · ${INVALID_REASONS.find((r) => r.value === doc.invalid?.reason)?.label ?? doc.invalid.reason}` : ''}
+          {doc.invalid.by ? ` · by ${doc.invalid.by}` : ''}
+          {doc.invalid.at ? ` · ${formatDateTime(doc.invalid.at)}` : ''}
+          <Box component="span" sx={{ display: 'block', fontSize: 13 }}>
+            Not counted in edit stats or accuracy.
+          </Box>
+        </Alert>
+        {nav?.nextId && (
+          <Button size="small" variant="contained" endIcon={<ArrowForwardIcon />} onClick={() => openCapture(nav.nextId!, true)}>
+            Next
+          </Button>
+        )}
+        {nav2}
       </Box>
-      {doc.noResult ? (
-        <Alert severity="info">No result saved for this scan yet, so there are no values to show.</Alert>
-      ) : (
-        <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr 1fr', md: 'repeat(4, minmax(0, 1fr))' }, gap: 1 }}>
-          <Field label="MRP" value={formatMRP(doc.metadata.mrp)} />
-          <Field label="Batch number" value={doc.metadata.batchNumber || '—'} mono />
-          <Field label="Expiry date" value={formatDate(doc.metadata.expiryDate)} />
-          <Field label="Manufacturing date" value={formatDate(doc.metadata.mfgDate)} />
+    );
+
+  /** "Your reading" form (4 boxes + submit). Shown under the media, or in the full-screen photo bar (with prev/next). */
+  const readingForm = (nav2?: ReactNode) =>
+    doc && (
+    <Box
+      component="form"
+      onSubmit={(e: FormEvent) => {
+        e.preventDefault();
+        submit(false);
+      }}
+      noValidate
+      sx={{ mt: nav2 ? 0 : 2 }}
+    >
+      <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1, mb: 1.5, flexWrap: 'wrap' }}>
+        <Box sx={{ display: 'flex', alignItems: 'baseline', gap: 1.25, flexWrap: 'wrap' }}>
+          <Typography variant="h5" component="h2">
+            Your reading
+          </Typography>
+          {doc.approval?.source === 'typed' && !doc.approval.stale && (
+            <Tooltip
+              title={`Approved by ${doc.approval.by ?? '—'}${doc.approval.at ? ` · ${formatDateTime(doc.approval.at)}` : ''}`}
+            >
+              <Box
+                component="span"
+                sx={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 0.5,
+                  px: 1,
+                  py: 0.25,
+                  borderRadius: '20px',
+                  fontSize: 12,
+                  fontWeight: 700,
+                  bgcolor: '#ecfdf5',
+                  color: '#007849',
+                  border: '1px solid #a7f3d0',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                <CheckIcon sx={{ fontSize: 14 }} />
+                {doc.metadataStatus && doc.grnStatus
+                  ? 'Approved · matches metadata + GRN'
+                  : doc.grnStatus
+                    ? 'Approved · matches GRN'
+                    : doc.metadataStatus
+                      ? 'Approved · matches metadata'
+                      : 'Approved · differs from both'}
+              </Box>
+            </Tooltip>
+          )}
         </Box>
+        <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap' }}>
+          {/* New scans only (old captures have no result to mark). */}
+          {doc.images && (
+            <>
+              <Tooltip title="Bad photo or not for this project — left out of stats and accuracy">
+                <span>
+                  <Button
+                    size="small"
+                    variant="outlined"
+                    color="error"
+                    aria-haspopup="menu"
+                    onClick={(e) => setInvalidMenu(e.currentTarget)}
+                    disabled={busy}
+                    startIcon={invalidMutation.isPending ? <CircularProgress size={14} color="inherit" /> : <InvalidIcon />}
+                    sx={{ whiteSpace: 'nowrap' }}
+                  >
+                    Image invalid
+                  </Button>
+                </span>
+              </Tooltip>
+              <Menu anchorEl={invalidMenu} open={!!invalidMenu} onClose={() => setInvalidMenu(null)}>
+                {INVALID_REASONS.map((r) => (
+                  <MenuItem key={r.value} onClick={() => markInvalid(r.value)}>
+                    {r.label}
+                  </MenuItem>
+                ))}
+                <MenuItem onClick={() => markInvalid()} sx={{ color: colors.muted }}>
+                  Skip reason
+                </MenuItem>
+              </Menu>
+            </>
+          )}
+          <Button
+            size="small"
+            variant="outlined"
+            color="secondary"
+            onClick={() => (setVals(EMPTY), setBlanks(NO_BLANKS), setErrs({}), setSent(false))}
+            disabled={!filled || busy}
+          >
+            Clear
+          </Button>
+          <Tooltip title={`Submit (${MOD}+S)`}>
+            <span>
+              <Button
+                size="small"
+                type="submit"
+                variant={nav?.nextId ? 'outlined' : 'contained'}
+                disabled={busy || !filled}
+                startIcon={mutation.isPending && !afterSave.current ? <CircularProgress size={14} color="inherit" /> : <CheckIcon />}
+              >
+                Submit values
+              </Button>
+            </span>
+          </Tooltip>
+          {nav?.nextId && (
+            <Tooltip title={filled ? `Submit, then next capture (${MOD}+Enter)` : `Next capture (${MOD}+Enter)`}>
+              <span>
+                <Button
+                  size="small"
+                  variant="contained"
+                  onClick={() => submit(true)}
+                  disabled={busy}
+                  endIcon={mutation.isPending && afterSave.current ? <CircularProgress size={14} color="inherit" /> : <ArrowForwardIcon />}
+                  sx={{ whiteSpace: 'nowrap' }}
+                >
+                  {filled && !sent ? 'Submit & next' : 'Next'}
+                </Button>
+              </span>
+            </Tooltip>
+          )}
+        </Box>
+      </Box>
+      <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr 1fr', lg: 'repeat(4, minmax(0,1fr))' }, gap: 1.5 }}>
+        {(() => {
+          const { endAdornment, ...p } = boxProps('mrp', 'MRP');
+          return (
+            <TextField
+              inputRef={firstRef}
+              {...p}
+              slotProps={{
+                inputLabel: blanks.mrp ? { shrink: true } : undefined,
+                input: { startAdornment: <InputAdornment position="start">₹</InputAdornment>, endAdornment },
+                htmlInput: { inputMode: 'decimal', autoComplete: 'off', readOnly: blanks.mrp },
+              }}
+            />
+          );
+        })()}
+        {(() => {
+          const { endAdornment, ...p } = boxProps('batch', 'Batch number');
+          return (
+            <TextField
+              {...p}
+              slotProps={{
+                inputLabel: blanks.batch ? { shrink: true } : undefined,
+                input: { endAdornment },
+                htmlInput: { style: { fontFamily: 'ui-monospace, monospace' }, autoComplete: 'off', spellCheck: false, readOnly: blanks.batch },
+              }}
+            />
+          );
+        })()}
+        {(['mfd', 'exp'] as const).map((k) => {
+          const { endAdornment, ...p } = boxProps(k, k === 'mfd' ? 'Manufacturing date' : 'Expiry date', true);
+          return (
+            <TextField
+              key={k}
+              {...p}
+              slotProps={{ inputLabel: { shrink: true }, input: { endAdornment }, htmlInput: { readOnly: blanks[k] } }}
+            />
+          );
+        })}
+      </Box>
+    </Box>
+    );
+
+  /** Full-screen photo bar: your reading + prev/next (metadata stays hidden). */
+  const fullBar = doc && (
+    <Box sx={{ px: { xs: 1.5, sm: 2 }, py: 1.5 }}>
+      {doc.noResult ? (
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, justifyContent: 'space-between', flexWrap: 'wrap' }}>
+          <Alert severity="info">No result saved for this scan yet, so there are no values to edit.</Alert>
+          {navBox}
+        </Box>
+      ) : doc.invalid ? (
+        invalidNote(navBox)
+      ) : canEdit ? (
+        readingForm(navBox)
+      ) : (
+        <Box sx={{ display: 'flex', justifyContent: 'flex-end' }}>{navBox}</Box>
       )}
     </Box>
   );
@@ -657,6 +868,7 @@ function DocumentDetail({ id }: { id: string }) {
                 </Typography>
                 <StatusChip status={doc.status} size="medium" />
                 {doc.recaptured && <RecapturedTag size="medium" />}
+                {doc.invalid && <InvalidTag info={doc.invalid} size="medium" />}
               </Box>
               <Typography sx={{ fontSize: 13, color: colors.muted, mt: 0.25 }}>
                 Captured {formatDateTime(doc.createdAt)}
@@ -720,7 +932,7 @@ function DocumentDetail({ id }: { id: string }) {
             <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, ml: 'auto' }}>
             {/* Photo zoom + full screen (ImageViewer puts its buttons here). */}
             <Box ref={setPhotoTools} sx={{ display: 'flex', alignItems: 'center', gap: 0.5, '&:empty': { display: 'none' } }} />
-            {hasVideo && (
+            {canSwitch && (
               <ToggleButtonGroup
                 size="small"
                 exclusive
@@ -747,7 +959,15 @@ function DocumentDetail({ id }: { id: string }) {
           {!doc ? (
             <Skeleton variant="rounded" sx={{ width: '100%', height: STAGE_H }} />
           ) : media === 'video' && frames ? (
-            <StreamPlayer ref={player} frames={frames} alt={doc.productName} height={STAGE_H} />
+            <StreamPlayer
+              ref={player}
+              frames={frames}
+              alt={doc.productName}
+              height={STAGE_H}
+              full={full}
+              onFullChange={setFull}
+              fullFooter={fullBar}
+            />
           ) : (
             <ImageViewer
               key={doc.id}
@@ -767,113 +987,10 @@ function DocumentDetail({ id }: { id: string }) {
             <Alert severity="info" sx={{ mt: 2 }}>
               No result saved for this scan yet, so there are no values to compare or edit.
             </Alert>
-          ) : doc && canEdit ? (
-            <Box
-              component="form"
-              onSubmit={(e: FormEvent) => {
-                e.preventDefault();
-                submit(false);
-              }}
-              noValidate
-              sx={{ mt: 2 }}
-            >
-              <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1, mb: 1.5, flexWrap: 'wrap' }}>
-                <Box sx={{ display: 'flex', alignItems: 'baseline', gap: 1.25, flexWrap: 'wrap' }}>
-                  <Typography variant="h5" component="h2">
-                    Your reading
-                  </Typography>
-                  <Typography
-                    sx={{ fontSize: 13, color: sent ? colors.brandDark : colors.muted, fontWeight: sent ? 600 : 400, fontVariantNumeric: 'tabular-nums' }}
-                  >
-                    {sent ? 'Submitted' : `${filled} of 4 filled · empty box keeps current value`}
-                  </Typography>
-                </Box>
-                <Box sx={{ display: 'flex', gap: 1 }}>
-                  <Button
-                    size="small"
-                    variant="outlined"
-                    color="secondary"
-                    onClick={() => (setVals(EMPTY), setErrs({}), setSent(false))}
-                    disabled={!filled || mutation.isPending}
-                  >
-                    Clear
-                  </Button>
-                  <Tooltip title={`Submit (${MOD}+S)`}>
-                    <span>
-                      <Button
-                        size="small"
-                        type="submit"
-                        variant={nav?.nextId ? 'outlined' : 'contained'}
-                        disabled={mutation.isPending || !filled}
-                        startIcon={mutation.isPending && !afterSave.current ? <CircularProgress size={14} color="inherit" /> : <CheckIcon />}
-                      >
-                        Submit values
-                      </Button>
-                    </span>
-                  </Tooltip>
-                  {nav?.nextId && (
-                    <Tooltip title={filled ? `Submit, then next capture (${MOD}+Enter)` : `Next capture (${MOD}+Enter)`}>
-                      <span>
-                        <Button
-                          size="small"
-                          variant="contained"
-                          onClick={() => submit(true)}
-                          disabled={mutation.isPending}
-                          endIcon={mutation.isPending && afterSave.current ? <CircularProgress size={14} color="inherit" /> : <ArrowForwardIcon />}
-                          sx={{ whiteSpace: 'nowrap' }}
-                        >
-                          {filled && !sent ? 'Submit & next' : 'Next'}
-                        </Button>
-                      </span>
-                    </Tooltip>
-                  )}
-                </Box>
-              </Box>
-              <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr 1fr', lg: 'repeat(4, minmax(0,1fr))' }, gap: 1.5 }}>
-                <TextField
-                  inputRef={firstRef}
-                  label="MRP"
-                  value={vals.mrp}
-                  onChange={setVal('mrp')}
-                  error={!!errs.mrp}
-                  helperText={errs.mrp}
-                  disabled={mutation.isPending}
-                  slotProps={{
-                    input: { startAdornment: <InputAdornment position="start">₹</InputAdornment> },
-                    htmlInput: { inputMode: 'decimal', autoComplete: 'off' },
-                  }}
-                />
-                <TextField
-                  label="Batch number"
-                  value={vals.batch}
-                  onChange={setVal('batch')}
-                  error={!!errs.batch}
-                  helperText={errs.batch}
-                  disabled={mutation.isPending}
-                  slotProps={{ htmlInput: { style: { fontFamily: 'ui-monospace, monospace' }, autoComplete: 'off', spellCheck: false } }}
-                />
-                <TextField
-                  label="Expiry date"
-                  type="date"
-                  value={vals.exp}
-                  onChange={setVal('exp')}
-                  error={!!errs.exp}
-                  helperText={errs.exp}
-                  disabled={mutation.isPending}
-                  slotProps={{ inputLabel: { shrink: true } }}
-                />
-                <TextField
-                  label="Manufacturing date"
-                  type="date"
-                  value={vals.mfd}
-                  onChange={setVal('mfd')}
-                  error={!!errs.mfd}
-                  helperText={errs.mfd}
-                  disabled={mutation.isPending}
-                  slotProps={{ inputLabel: { shrink: true } }}
-                />
-              </Box>
-            </Box>
+          ) : doc?.invalid ? (
+            !full && invalidNote()
+          ) : doc && canEdit && !full ? (
+            readingForm()
           ) : null}
         </Paper>
 
@@ -914,9 +1031,9 @@ function DocumentDetail({ id }: { id: string }) {
                     <ApproveControl
                       approved={!!doc.metadataStatus}
                       approval={doc.approval}
-                      canApprove={canApprove}
-                      pending={approveMut.isPending && approveMut.variables === 'metadata'}
-                      onApprove={() => approveMut.mutate('metadata')}
+                      canApprove={false}
+                      pending={false}
+                      onApprove={() => {}}
                       label="metadata"
                     />
                   ) : undefined
@@ -962,9 +1079,9 @@ function DocumentDetail({ id }: { id: string }) {
                     <ApproveControl
                       approved={!!doc.grnStatus}
                       approval={doc.approval}
-                      canApprove={canApprove && !!doc.images}
-                      pending={approveMut.isPending && approveMut.variables === 'grn'}
-                      onApprove={() => approveMut.mutate('grn')}
+                      canApprove={false}
+                      pending={false}
+                      onApprove={() => {}}
                       label="GRN values"
                     />
                   }

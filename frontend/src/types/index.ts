@@ -31,6 +31,14 @@ export interface HistoryEntry {
   editedAt: string;
 }
 
+export type InvalidReason = 'bad_photo' | 'blurred' | 'low_light';
+/** Image marked invalid by a person → left out of edit stats + accuracy. */
+export interface InvalidInfo {
+  reason: InvalidReason | null;
+  by: string | null;
+  at: string | null;
+}
+
 export interface DocumentItem {
   /** Row id: request_id for new scans, env_id for old captures. */
   id: string;
@@ -58,6 +66,8 @@ export interface DocumentItem {
   noResult?: boolean;
   /** Split team: who this capture is assigned to (name). null = shared (old capture). */
   assignedTo?: string | null;
+  /** Image marked invalid. null / missing = fine. */
+  invalid?: InvalidInfo | null;
   /** True when client GRN revalidation data was uploaded and any field was changed. */
   grnEdited?: boolean;
   /** GRN revalidation values from client-submitted Excel. Null when no GRN data uploaded. */
@@ -85,8 +95,9 @@ export interface ApprovalMarks {
 }
 
 export interface Approval {
-  /** What was approved: metadata (values shown), GRN, or auto (values matched GRN on all fields). */
-  source: 'metadata' | 'grn' | 'auto';
+  /** What was approved: metadata (values shown), GRN, auto (values matched GRN on all fields),
+   *  or typed (annotator's full reading on a GRN capture = final). */
+  source: 'metadata' | 'grn' | 'auto' | 'typed';
   by: string | null;
   at: string | null;
   model: ApprovalMarks | null;
@@ -138,6 +149,12 @@ export interface ListParams {
   editor?: string;
   /** Show only captures with GRN revalidation changes. */
   grnEdited?: boolean;
+  /** Filters button: SDK changed a value / GRN uploaded / approved automatically. */
+  sdkEdited?: boolean;
+  grnUpdated?: boolean;
+  autoApproved?: boolean;
+  /** Filters button: image marked invalid. */
+  invalid?: boolean;
   /** Show only approved captures. */
   approved?: boolean;
 }
@@ -262,6 +279,8 @@ export type EditSource = 'dashboard' | 'sdk';
 
 export interface EditStats {
   total: number;
+  /** Images marked invalid → not in total or any count. */
+  invalid?: number;
   /** Images where final ≠ OCR (any source). */
   changed: FieldCounts;
   /** Images where that source changed the field (a later revert still counts). */
@@ -366,6 +385,8 @@ export interface SplitMember {
   joinedAt: string | null;
   /** Captures assigned today (IST) / in total. */
   today: number;
+  /** Part of `today` that is SDK edited. */
+  todaySdk: number;
   total: number;
 }
 export interface SplitOverview {
@@ -386,13 +407,25 @@ export interface SplitAssigner {
   lastError: { at: string | null; message: string } | null;
   /** Active members this copy knows about. */
   members: number;
+  /** New captures waiting ~2 min for a possible SDK edit before they get a person. */
+  waiting: number;
   /** Today on this copy: new captures found, shared out, kept shared (began before the team). */
   today: { found: number; assigned: number; keptShared: number };
 }
+export interface SplitKinds {
+  sdk: number;
+  normal: number;
+}
 export interface SplitDivideResult {
+  /** Captures that get a (new) person = shared + moved. */
   captures: number;
-  days: { day: string; captures: number }[];
-  perMember: { id: string; captures: number }[];
+  /** Nobody had them yet. */
+  shared: number;
+  /** Moved from one person to another. */
+  moved: number;
+  /** Days with captures. */
+  days: number;
+  perMember: { id: string; before: SplitKinds; after: SplitKinds }[];
   done: boolean;
 }
 
@@ -454,6 +487,8 @@ export interface AccuracyReport {
   total: number;
   /** Auto approved, not GRN-edited → not scored (scan = GRN on all fields). */
   autoSkipped?: number;
+  /** Image marked invalid → not scored. */
+  invalidSkipped?: number;
   /** Keys: ALL, EDITED, NOT_EDITED, client:<key>. */
   groups: Record<string, AccGroup>;
   order: string[];

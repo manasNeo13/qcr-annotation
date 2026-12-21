@@ -345,6 +345,10 @@ export const mockApi = {
     throw new ApiError('Approve is not available in demo mode', 501);
   },
 
+  async setInvalid(): Promise<DocumentItem> {
+    throw new ApiError('Marking invalid is not available in demo mode', 501);
+  },
+
   async uploadClientRevalidateData(): Promise<UploadResult> {
     await delay(800);
     return { message: 'Mock: 0 rows processed', inserted: 0, updated: 0, skipped: 0 };

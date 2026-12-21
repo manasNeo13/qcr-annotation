@@ -1,17 +1,17 @@
 /**
- * Live captures: one shared poller per backend process; browsers ask /api/live/events every 15s.
+ * Live captures: one shared poller per backend process; browsers ask /api/live/events every 30s.
  *
- *   DB  ──(every 15s, metadata by _id)──▶ poller ──▶ buffer (15 min) ──▶ /api/live/events?since=
+ *   DB  ──(every 30s, metadata by _id)──▶ poller ──▶ buffer (15 min) ──▶ /api/live/events?since=
  *
  * - Polls only while someone is watching (a browser asked in the last ~40s).
  * - Browser away longer than the buffer / poller restarted since → `stale: true` → browser reloads lists.
  * - Re-reads the last 2 min each tick (inserts can land slightly out of _id order) + `seen` set → no dupes.
  * - Docs without image / environment yet are re-checked for up to 10 min, then dropped.
- * - DB errors → back off (15s, 30s, 60s, max 2 min). Never crashes the API.
+ * - DB errors → back off (30s, 60s, 2 min, max 4 min). Never crashes the API.
  * - Events are filtered per user by store scope (repo.live.visibleTo).
  * - Edits (any app) on captures from the last 24h: value fingerprints compared tick to tick → "updated" { envs }.
- * - Deletions: fingerprint vanished, or total doc count dropped → "changed" to everyone → browsers reload lists.
- *   (Older captures: edits not seen; delete + insert within one tick can hide a deletion.)
+ *   (Older captures: edits not seen.)
+ * - Deletions are NOT watched (rare; 2026-12-05) → deleted captures leave lists on the next reload / new capture.
  */
 import { env } from '../config/env.js';
 import { repo } from '../repos/index.js';
@@ -20,7 +20,7 @@ import { getAlertAt } from './alerts.js';
 // Split team: assign new captures BEFORE announcing → members' lists + events already filtered.
 const split = env.DATA_SOURCE === 'mongo' ? await import('../repos/split.js') : null;
 
-export const POLL_MS = 15_000;
+export const POLL_MS = 30_000;
 const OVERLAP_MS = 120_000;
 const WAIT_MAX_MS = 10 * 60_000;
 const BUFFER_MS = 15 * 60_000;
@@ -41,8 +41,6 @@ let bookmark = 0; // newest insert time seen (ms)
 let failures = 0;
 let lastPoll = 0;
 let runStart = 0; // server ms the current poller run started (events before it unknown)
-let lastCount = null; // metadata doc count at last tick
-let changedAt = 0; // server ms of last detected deletion
 let prints = null; // metadata _id → { env, hash } at last tick
 /** Edited captures: { env, key, stores, at }. */
 let updBuffer = [];
@@ -58,7 +56,6 @@ function ensureRunning() {
   if (timer) return;
   // Fresh start (boot or after idle): first tick only marks what exists as seen.
   primed = false;
-  lastCount = null;
   prints = null;
   bookmark = Date.now();
   runStart = bookmark;
@@ -100,32 +97,28 @@ async function collect() {
   return ready;
 }
 
-/** ObjectId hex lower bound for a time (ms). */
-const idAt = (ms) => Math.floor(ms / 1000).toString(16).padStart(8, '0') + '0000000000000000';
+/** Split team: captures handed to a member since the last tick (after the SDK-edit wait, or swapped). */
+async function collectAssigned() {
+  const now = Date.now();
+  const list = (await repo.live.assignedSince(now - 2 * OVERLAP_MS - POLL_MS)).filter((e) => !seen.has(`${e.id}>${e.to}`));
+  for (const e of list) seen.set(`${e.id}>${e.to}`, now);
+  return list.map((e) => ({ ...e, stores: [], at: now }));
+}
 
-/** Compare fingerprints with last tick → edited captures [{ env, key }] + whether recent docs vanished. */
+/** Compare fingerprints with last tick → edited captures [{ env, key }]. */
 async function detectEdits() {
   const since = Date.now() - EDIT_WINDOW_MS;
   const list = await repo.live.prints(since, EDIT_LIMIT);
   const next = new Map(list.map((p) => [p.id, p]));
   const prev = prints;
   prints = next;
-  if (!prev) return { edited: [], removed: false };
-  // Missing ids count as deleted only inside the range we actually read (limit hit → oldest read id).
-  const floor = list.length >= EDIT_LIMIT ? list[list.length - 1].id : idAt(since);
+  if (!prev) return [];
   const edited = new Map(); // env → row key
-  let removed = false;
   for (const [id, p] of next) {
     const old = prev.get(id);
     if (old && old.hash !== p.hash && p.env) edited.set(p.env, p.key ?? p.env);
   }
-  for (const [id, old] of prev) {
-    if (!next.has(id) && id > floor) {
-      removed = true;
-      if (old.env) edited.set(old.env, old.key ?? old.env);
-    }
-  }
-  return { edited: [...edited].map(([env, key]) => ({ env, key })), removed };
+  return [...edited].map(([env, key]) => ({ env, key }));
 }
 
 async function tick() {
@@ -133,11 +126,11 @@ async function tick() {
   if (!isActive()) return; // nobody watching → stop; next poll restarts
   try {
     await split?.assignNow().catch((e) => console.warn(`[split] assign failed: ${e.message}`));
+    const first = !primed;
     const events = await collect();
-    const { edited, removed } = await detectEdits();
-    const count = await repo.live.count();
-    const deleted = removed || (lastCount != null && count < lastCount);
-    lastCount = count;
+    const handed = await collectAssigned(); // first tick: only marks as seen
+    if (!first) events.push(...handed);
+    const edited = await detectEdits();
     failures = 0;
     if (edited.length) {
       const now = Date.now();
@@ -145,11 +138,6 @@ async function tick() {
       const ups = edited.filter((e) => stores.has(e.env)).map((e) => ({ ...e, stores: stores.get(e.env), at: now }));
       updBuffer = [...updBuffer.filter((u) => now - u.at < BUFFER_MS), ...ups];
       for (const fn of listeners) fn([]); // status/order may change → drop cached id lists
-    }
-    if (deleted) {
-      changedAt = Date.now();
-      repo.live.onAnnounced([]);
-      for (const fn of listeners) fn([]);
     }
     if (events.length) {
       const now = Date.now();
@@ -182,7 +170,7 @@ export async function poll(req, res) {
     interval: POLL_MS,
     events,
     updated,
-    changed: !!since && changedAt > since,
+    changed: false, // deletions not watched any more; field kept for older browsers
     stale,
     alertSince: !!since && getAlertAt() > since,
   });

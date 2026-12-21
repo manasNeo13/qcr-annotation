@@ -110,7 +110,10 @@ function MoveDialog({ data, from, onClose }: { data: SplitOverview; from: SplitM
   );
 }
 
-/** Divide captures of chosen past days (nobody's yet) among the team. Preview first, then confirm. */
+/** "12 → 15", or just "12" when unchanged. */
+const change = (a: number, b: number) => (a === b ? a : `${a} → ${b}`);
+
+/** Balance chosen days: everyone gets equal SDK edited + equal normal captures. Preview first, then confirm. */
 function DivideDialog({ data, onClose }: { data: SplitOverview; onClose: () => void }) {
   const qc = useQueryClient();
   const [fromDay, setFromDay] = useState(data.today);
@@ -119,13 +122,13 @@ function DivideDialog({ data, onClose }: { data: SplitOverview; onClose: () => v
   const name = (id: string) => data.members.find((m) => m.id === id)?.name ?? id;
   const run = useMutation({
     mutationFn: (dry: boolean) => adminApi.divideSplit({ fromDay, toDay, dry }),
-    onSuccess: (r) => {
-      if (!r.done) return setPreview(r);
+    onSuccess: (r, dry) => {
+      if (dry) return setPreview(r);
       qc.invalidateQueries({ queryKey: ['admin'] });
-      toast.success(`Divided ${r.captures} capture${r.captures === 1 ? '' : 's'}`);
+      toast.success(r.done ? `Balanced: ${r.shared} shared out, ${r.moved} moved` : 'Already balanced');
       onClose();
     },
-    onError: (e: Error) => toast.error(e.message || 'Could not divide'),
+    onError: (e: Error) => toast.error(e.message || 'Could not balance'),
   });
   const badRange = !fromDay || !toDay || fromDay > toDay;
   const setDay = (f: (v: string) => void) => (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -134,11 +137,11 @@ function DivideDialog({ data, onClose }: { data: SplitOverview; onClose: () => v
   };
   return (
     <Dialog open onClose={onClose} fullWidth maxWidth="xs">
-      <DialogTitle>Divide past days</DialogTitle>
+      <DialogTitle>Balance past days</DialogTitle>
       <DialogContent sx={{ display: 'flex', flexDirection: 'column', gap: 2, pt: '8px !important' }}>
         <Typography sx={{ fontSize: 13.5, color: colors.muted }}>
-          Captures of these days that nobody has yet get shared out equally, per day. After this, each person sees only their own
-          from those days.
+          For each day, everyone gets the same number of SDK edited captures and the same number of normal ones. Finished work
+          (approved or edited) stays with the same person, and so do captures of inactive people.
         </Typography>
         <Box sx={{ display: 'flex', gap: 1.5 }}>
           <TextField label="From day" type="date" size="small" value={fromDay} onChange={setDay(setFromDay)} slotProps={{ inputLabel: { shrink: true } }} fullWidth />
@@ -154,21 +157,37 @@ function DivideDialog({ data, onClose }: { data: SplitOverview; onClose: () => v
           />
         </Box>
         {preview && (
-          <Alert severity={preview.captures ? 'info' : 'warning'} icon={false}>
-            {preview.captures ? (
+          <Alert severity={preview.captures ? 'info' : 'success'} icon={false} sx={{ '& .MuiAlert-message': { width: '100%' } }}>
+            {preview.perMember.some((p) => p.after.sdk + p.after.normal > 0) ? (
               <>
                 <Typography sx={{ fontWeight: 700, fontSize: 14, mb: 0.5 }}>
-                  {preview.captures} capture{preview.captures === 1 ? '' : 's'} over {preview.days.length} day
-                  {preview.days.length === 1 ? '' : 's'}
+                  {preview.captures
+                    ? `${preview.shared} to share out · ${preview.moved} to move`
+                    : 'Already as equal as possible — nothing to change'}
                 </Typography>
-                {preview.perMember.map((p) => (
-                  <Typography key={p.id} sx={{ fontSize: 13 }}>
-                    {name(p.id)}: <b>{p.captures}</b>
-                  </Typography>
-                ))}
+                <Table size="small" sx={{ '& td, & th': { px: 0.5, fontSize: 13, bgcolor: 'transparent' } }}>
+                  <TableHead>
+                    <TableRow>
+                      <TableCell>Person</TableCell>
+                      <TableCell align="right">SDK edited</TableCell>
+                      <TableCell align="right">Normal</TableCell>
+                      <TableCell align="right">Total</TableCell>
+                    </TableRow>
+                  </TableHead>
+                  <TableBody>
+                    {preview.perMember.map((p) => (
+                      <TableRow key={p.id}>
+                        <TableCell>{name(p.id)}</TableCell>
+                        <TableCell align="right">{change(p.before.sdk, p.after.sdk)}</TableCell>
+                        <TableCell align="right">{change(p.before.normal, p.after.normal)}</TableCell>
+                        <TableCell align="right">{change(p.before.sdk + p.before.normal, p.after.sdk + p.after.normal)}</TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
               </>
             ) : (
-              'Nothing to divide — no unassigned captures on those days.'
+              'No captures to balance on those days.'
             )}
           </Alert>
         )}
@@ -177,7 +196,7 @@ function DivideDialog({ data, onClose }: { data: SplitOverview; onClose: () => v
         <Button onClick={onClose}>Cancel</Button>
         {preview?.captures ? (
           <Button variant="contained" disabled={run.isPending} onClick={() => run.mutate(false)}>
-            Divide {preview.captures}
+            Balance
           </Button>
         ) : (
           <Button variant="contained" disabled={badRange || run.isPending} onClick={() => run.mutate(true)}>
@@ -264,7 +283,7 @@ function AssignerStatus({ a }: { a: SplitAssigner }) {
         {stuck ? 'not running' : `last check ${ago}s ago`}
         {a.lastError ? ` · error: ${a.lastError.message}` : ''}
       </span>
-      <span>Today: {t.found} new found · {t.assigned} shared out · {t.keptShared} kept shared (began before team)</span>
+      <span>Today: {t.found} new found · {t.assigned} shared out · {t.keptShared} kept shared (began before team) · {a.waiting} waiting for SDK edit</span>
       <span>Members known: {a.members}</span>
       <span>Server: {a.server} (since {a.bootAt ? formatDateTime(a.bootAt) : '—'})</span>
     </Box>
@@ -280,7 +299,7 @@ export default function SplitTeamTab() {
   const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ADMIN_KEYS.split,
     queryFn: adminApi.split,
-    refetchInterval: 30_000,
+    refetchInterval: 60_000,
   });
   const [adding, setAdding] = useState(false);
   const [dividing, setDividing] = useState(false);
@@ -320,7 +339,7 @@ export default function SplitTeamTab() {
           <Typography sx={{ fontWeight: 700, color: colors.textDark }}>Work split</Typography>
           <Typography sx={{ fontSize: 13, color: colors.muted }}>
             {data?.startedAt
-              ? `New captures since ${formatDateTime(data.startedAt)} are shared out equally each day. Older ones: everyone on the team sees them, unless you divide those days.`
+              ? `New captures since ${formatDateTime(data.startedAt)} are shared out equally each day, SDK edited and normal ones separately, about 2 minutes after they arrive. Older ones: everyone on the team sees them, unless you balance those days.`
               : 'Add people to start. From then on, new captures are shared out equally each day.'}
           </Typography>
         </Box>
@@ -328,7 +347,7 @@ export default function SplitTeamTab() {
           <Chip label={`Today: ${todayTotal} capture${todayTotal === 1 ? '' : 's'}`} sx={{ fontWeight: 600, bgcolor: colors.brandSoft, color: colors.brandDark }} />
         )}
         <Button variant="outlined" startIcon={<CallSplitIcon />} disabled={!data?.members.some((m) => m.active)} onClick={() => setDividing(true)}>
-          Divide past days
+          Balance past days
         </Button>
         <Button variant="contained" startIcon={<PersonAddIcon />} disabled={!data} onClick={() => setAdding(true)}>
           Add people
@@ -343,6 +362,7 @@ export default function SplitTeamTab() {
               <TableCell>Person</TableCell>
               <TableCell>Status</TableCell>
               <TableCell align="right">Today</TableCell>
+              <TableCell align="right">SDK edited today</TableCell>
               <TableCell align="right">Total</TableCell>
               <TableCell>Joined</TableCell>
               <TableCell width={96} />
@@ -352,14 +372,14 @@ export default function SplitTeamTab() {
             {isLoading ? (
               Array.from({ length: 3 }).map((_, i) => (
                 <TableRow key={i}>
-                  <TableCell colSpan={6}>
+                  <TableCell colSpan={7}>
                     <Skeleton height={32} />
                   </TableCell>
                 </TableRow>
               ))
             ) : !data?.members.length ? (
               <TableRow>
-                <TableCell colSpan={6} sx={{ py: 6, textAlign: 'center', color: colors.muted }}>
+                <TableCell colSpan={7} sx={{ py: 6, textAlign: 'center', color: colors.muted }}>
                   No one on the split team yet.
                 </TableCell>
               </TableRow>
@@ -377,6 +397,7 @@ export default function SplitTeamTab() {
                     )}
                   </TableCell>
                   <TableCell align="right" sx={{ fontWeight: 700 }}>{m.today}</TableCell>
+                  <TableCell align="right">{m.todaySdk}</TableCell>
                   <TableCell align="right">{m.total}</TableCell>
                   <TableCell sx={{ whiteSpace: 'nowrap', color: colors.muted, fontSize: 13 }}>{formatDateTime(m.joinedAt ?? undefined)}</TableCell>
                   <TableCell align="right" sx={{ whiteSpace: 'nowrap' }}>

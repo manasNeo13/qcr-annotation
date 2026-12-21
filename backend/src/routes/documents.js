@@ -3,6 +3,7 @@ import { HttpError, notFound } from '../lib/httpError.js';
 import {
   daysQuerySchema,
   editedQuerySchema,
+  invalidBodySchema,
   listQuerySchema,
   neighborsQuerySchema,
   parse, statsQuerySchema,
@@ -148,6 +149,16 @@ router.get('/:id', canView, async (req, res) => {
 router.patch('/:id', requirePerm('edit_capture'), async (req, res) => {
   const { metadata } = parse(updateBodySchema, req.body ?? {});
   const doc = await repo.documents.update(req.params.id, metadata, req.user);
+  idsCache.clear();
+  if (!doc) throw notFound('Document');
+  res.json(await presentOne(doc));
+});
+
+/** Mark / unmark "Image invalid" → left out of edit stats + accuracy. Body { invalid, reason? }. */
+router.post('/:id/invalid', requirePerm('edit_capture'), async (req, res) => {
+  const body = parse(invalidBodySchema, req.body ?? {});
+  if (!repo.documents.setInvalid) throw new HttpError(501, 'Marking invalid needs the Mongo data source');
+  const doc = await repo.documents.setInvalid(req.params.id, body, req.user);
   idsCache.clear();
   if (!doc) throw notFound('Document');
   res.json(await presentOne(doc));
