@@ -2304,15 +2304,29 @@ export const mongoRepo = {
 
 // Writes → clear cached stats/accuracy again once done (a stats call that ran during the write may have cached old numbers),
 // and drop saved daily stats they touch (edit / approve → that capture's day; GRN upload / backfill → every day).
-for (const name of ['approve', 'update', 'setInvalid', 'upsertGrnData', 'backfillApprovals']) {
+for (const name of ['approve', 'update', 'setInvalid']) {
   const fn = mongoRepo.documents[name];
   mongoRepo.documents[name] = async function (...args) {
     try {
       return await fn.apply(this, args);
     } finally {
       try {
-        if (name === 'approve' || name === 'update' || name === 'setInvalid') await dropDaysOf([String(args[0])]);
-        else if (name === 'upsertGrnData' || !args[0]?.dry) await col(DAILY).deleteMany({});
+        await dropDaysOf([String(args[0])]);
+      } catch (e) {
+        console.warn(`[stats] drop saved days failed: ${e.message}`);
+      }
+      clearResults();
+    }
+  };
+}
+for (const name of ['upsertGrnData', 'backfillApprovals']) {
+  const fn = mongoRepo.sessionResults[name];
+  mongoRepo.sessionResults[name] = async function (...args) {
+    try {
+      return await fn.apply(this, args);
+    } finally {
+      try {
+        if (name === 'upsertGrnData' || !args[0]?.dry) await col(DAILY).deleteMany({});
       } catch (e) {
         console.warn(`[stats] drop saved days failed: ${e.message}`);
       }
