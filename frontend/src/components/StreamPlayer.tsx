@@ -1,6 +1,7 @@
 /**
  * Stream pipeline "video": the capture's frames (few, ~8) flipped at 3.5–5 frames a second, looping.
  * Plays once the first 4 frames load; the rest join while it plays (max 100 from the server). Space = play / pause.
+ * Zoom 2× / 3×: hovering the video magnifies the part under the mouse (phone videos are small / far away).
  */
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useState, type ReactNode } from 'react';
 import {
@@ -20,6 +21,7 @@ import PrevIcon from '@mui/icons-material/SkipPrevious';
 import NextIcon from '@mui/icons-material/SkipNext';
 import FullIcon from '@mui/icons-material/Fullscreen';
 import CloseIcon from '@mui/icons-material/Close';
+import ZoomIcon from '@mui/icons-material/ZoomIn';
 import { colors } from '../theme';
 
 export const FPS_OPTIONS = [3.5, 4, 5] as const;
@@ -33,6 +35,16 @@ const readFps = () => {
     return (FPS_OPTIONS as readonly number[]).includes(v) ? v : DEFAULT_FPS;
   } catch {
     return DEFAULT_FPS;
+  }
+};
+export const ZOOM_OPTIONS = [1, 2, 3] as const; // 1 = off
+const ZOOM_KEY = 'stream.zoom';
+const readZoom = () => {
+  try {
+    const v = Number(localStorage.getItem(ZOOM_KEY));
+    return (ZOOM_OPTIONS as readonly number[]).includes(v) ? v : 2;
+  } catch {
+    return 2;
   }
 };
 const reducedMotion = () => typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
@@ -57,6 +69,7 @@ const StreamPlayer = forwardRef<
   const [idx, setIdx] = useState(0);
   const [playing, setPlaying] = useState(() => !reducedMotion());
   const [fps, setFpsState] = useState(readFps);
+  const [zoom, setZoomState] = useState(readZoom);
   const [fullOwn, setFullOwn] = useState(false);
   const full = onFullChange ? !!fullProp : fullOwn;
   const setFull = onFullChange ?? setFullOwn;
@@ -113,6 +126,37 @@ const StreamPlayer = forwardRef<
       /* private mode */
     }
   };
+  const setZoom = (v: number) => {
+    setZoomState(v);
+    try {
+      localStorage.setItem(ZOOM_KEY, String(v));
+    } catch {
+      /* private mode */
+    }
+  };
+  // Magnifier: scale the frame stack around the mouse. Style set directly (no re-render on every mouse move).
+  const zoomAt = (e: React.MouseEvent<HTMLElement>) => {
+    const layer = e.currentTarget.querySelector<HTMLElement>('[data-zoom]');
+    if (!layer) return;
+    if (zoom <= 1) {
+      layer.style.transform = '';
+      return;
+    }
+    const r = e.currentTarget.getBoundingClientRect();
+    const x = Math.min(Math.max(((e.clientX - r.left) / r.width) * 100, 0), 100);
+    const y = Math.min(Math.max(((e.clientY - r.top) / r.height) * 100, 0), 100);
+    layer.style.transformOrigin = `${x}% ${y}%`;
+    layer.style.transform = `scale(${zoom})`;
+  };
+  const zoomOut = (e: React.MouseEvent<HTMLElement>) => {
+    const layer = e.currentTarget.querySelector<HTMLElement>('[data-zoom]');
+    if (layer) layer.style.transform = '';
+  };
+  const toggleSx = {
+    '& .MuiToggleButton-root': { color: 'rgba(255,255,255,.75)', borderColor: 'rgba(255,255,255,.2)', px: 0.9, py: 0.2, fontSize: 12, fontWeight: 600, textTransform: 'none' },
+    '& .Mui-selected': { color: '#fff !important', bgcolor: 'rgba(255,255,255,.18) !important' },
+  };
+
   useImperativeHandle(ref, () => ({ toggle: () => setPlaying((p) => !p) }), []);
 
   const pos = Math.max(good.indexOf(idx), 0);
@@ -128,7 +172,11 @@ const StreamPlayer = forwardRef<
         flexDirection: 'column',
       }}
     >
-      <Box sx={{ flex: 1, minHeight: 0, position: 'relative' }}>
+      <Box
+        onMouseMove={zoomAt}
+        onMouseLeave={zoomOut}
+        sx={{ flex: 1, minHeight: 0, position: 'relative', overflow: 'hidden', cursor: ready && zoom > 1 ? 'zoom-in' : undefined }}
+      >
         {!ready ? (
           <Box sx={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', color: 'rgba(255,255,255,.75)' }}>
             <Box sx={{ textAlign: 'center' }}>
@@ -143,8 +191,9 @@ const StreamPlayer = forwardRef<
             <Typography sx={{ color: 'rgba(255,255,255,.7)', fontSize: 14 }}>Video not available — see Photos</Typography>
           </Box>
         ) : (
-          // All frames stacked; only the current one shows → no reload flicker.
-          frames.map((src, i) =>
+          // All frames stacked; only the current one shows → no reload flicker. Layer = what the magnifier scales.
+          <Box data-zoom sx={{ position: 'absolute', inset: 0, transition: 'transform .12s ease-out', willChange: 'transform' }}>
+          {frames.map((src, i) =>
             st[i] !== 'ok' || i >= head ? null : (
               <Box
                 key={src}
@@ -163,7 +212,8 @@ const StreamPlayer = forwardRef<
                 }}
               />
             ),
-          )
+          )}
+          </Box>
         )}
         {ready && good.length > 0 && (
           <Box
@@ -252,10 +302,7 @@ const StreamPlayer = forwardRef<
           value={fps}
           onChange={(_, v: number | null) => v && setFps(v)}
           aria-label="Frames per second"
-          sx={{
-            '& .MuiToggleButton-root': { color: 'rgba(255,255,255,.75)', borderColor: 'rgba(255,255,255,.2)', px: 0.9, py: 0.2, fontSize: 12, fontWeight: 600, textTransform: 'none' },
-            '& .Mui-selected': { color: '#fff !important', bgcolor: 'rgba(255,255,255,.18) !important' },
-          }}
+          sx={toggleSx}
         >
           {FPS_OPTIONS.map((f) => (
             <ToggleButton key={f} value={f} aria-label={`${f} frames per second`}>
@@ -264,6 +311,16 @@ const StreamPlayer = forwardRef<
           ))}
         </ToggleButtonGroup>
         <Typography sx={{ fontSize: 11.5, color: 'rgba(255,255,255,.6)', display: { xs: 'none', sm: 'block' } }}>fps</Typography>
+        <Tooltip title="Magnify: hover the video to enlarge that part">
+          <ZoomIcon fontSize="small" sx={{ ml: { xs: 0.5, sm: 1 }, color: 'rgba(255,255,255,.75)' }} />
+        </Tooltip>
+        <ToggleButtonGroup size="small" exclusive value={zoom} onChange={(_, v: number | null) => v && setZoom(v)} aria-label="Hover zoom" sx={toggleSx}>
+          {ZOOM_OPTIONS.map((z) => (
+            <ToggleButton key={z} value={z} aria-label={z === 1 ? 'Zoom off' : `Zoom ${z} times`}>
+              {z === 1 ? 'Off' : `${z}×`}
+            </ToggleButton>
+          ))}
+        </ToggleButtonGroup>
       </Box>
     </Box>
   );

@@ -1046,9 +1046,8 @@ async function rebuildAccuracy(client) {
     accIndexReady = true;
   }
   const envs = (await scanEnvs()).filter((x) => x.client === client).map((x) => x.env);
-  const rows = envs.length
-    ? await col('metadata').aggregate(rowStages(envs), { allowDiskUse: true }).toArray()
-    : [];
+  // Whole history in 30-day windows (one query times out); only GRN-edited scans kept per window.
+  const rows = envs.length ? await rowsFor(envs, {}, [{ $match: { scan: true, noResult: false, grnEdited: true } }]) : [];
   const items = rows
     .filter((r) => r.scan && !r.noResult && r.grnEdited && isApprovedRow(r))
     .map((r) => accuracyItem(r, client, null))
@@ -1109,7 +1108,7 @@ function scheduleAccuracy(envIdOrClient, { isClient = false } = {}) {
  */
 async function autoApproveEnvs(envIds, { dry = false } = {}) {
   if (!envIds.length) return { autoApproved: 0, cleared: 0, retyped: 0 };
-  const rows = await col('metadata').aggregate(rowStages(envIds), { allowDiskUse: true }).toArray();
+  const rows = await rowsFor(envIds, {}, [{ $match: { scan: true, noResult: false } }]);
   const ops = [];
   const touched = new Set();
   let autoApproved = 0;
@@ -1165,6 +1164,52 @@ async function autoApproveEnvs(envIds, { dry = false } = {}) {
   return { autoApproved, cleared, retyped };
 }
 
+// ── "All dates" in 30-day pieces ──────────────────────────────────────────
+/**
+ * One query over the whole history times out on Cosmos (120 s) and loads every row. Accuracy rebuild, GRN auto approve
+ * and Accuracy "all dates" instead run it one 30-day window at a time, keeping only the rows they need.
+ */
+let firstDayCache = null;
+/** First capture day (IST) in the DB. Cached 1 h. */
+async function firstDay() {
+  if (firstDayCache && Date.now() - firstDayCache.at < 3600_000) return firstDayCache.day;
+  const [[a], [b]] = await Promise.all([
+    col('metadata').find({ timestamp: { $type: 'date' } }, { projection: { timestamp: 1 } }).sort({ timestamp: 1 }).limit(1).toArray(),
+    col('metadata').find({ started_at: { $type: 'date' } }, { projection: { started_at: 1 } }).sort({ started_at: 1 }).limit(1).toArray(),
+  ]);
+  const t = Math.min(a?.timestamp?.getTime() ?? Infinity, b?.started_at?.getTime() ?? Infinity);
+  const day = istDay(Number.isFinite(t) ? new Date(t) : new Date());
+  firstDayCache = { at: Date.now(), day };
+  return day;
+}
+
+const CHUNK_DAYS = 30;
+/** [{ from, to }] 30-day windows from the first capture day to today, newest first. */
+async function dayChunks() {
+  const days = dayList(await firstDay(), istDay(new Date()));
+  const out = [];
+  for (let i = 0; i < days.length; i += CHUNK_DAYS) out.push({ from: days[i], to: days[Math.min(i + CHUNK_DAYS, days.length) - 1] });
+  return out.reverse();
+}
+
+/**
+ * Rows over a date range. No range ("all dates") → one window at a time. `tail` runs after rowStages in each
+ * window and must keep _id + ts (no grouping). A request seen in two windows (retakes across an edge) → newest kept.
+ */
+async function rowsFor(envIds, { from, to } = {}, tail = []) {
+  if (from) return col('metadata').aggregate([...rowStages(envIds, { from, to }), ...tail], { allowDiskUse: true }).toArray();
+  const seen = new Map();
+  for (const range of await dayChunks()) {
+    const rows = await col('metadata').aggregate([...rowStages(envIds, range), ...tail], { allowDiskUse: true }).toArray();
+    for (const r of rows) {
+      const k = String(r._id);
+      const prev = seen.get(k);
+      if (!prev || (r.ts ?? 0) > (prev.ts ?? 0)) seen.set(k, r);
+    }
+  }
+  return [...seen.values()];
+}
+
 /**
  * Indexes the dashboard queries lean on (date pre-filter, row lookups, scan join).
  * Safe to run every start: existing ones are a no-op. One failing (e.g. Cosmos limits) doesn't stop the rest.
@@ -1180,6 +1225,7 @@ const INDEXES = [
   ['environment', { client_name: 1 }],
   ['stats_daily', { day: 1 }],
   ['metadata', { assigned_at: 1 }],
+  ['session_results', { edited: 1, updated_at: 1 }], // alert worker: every 15 s
 ];
 async function ensureIndexes() {
   for (const [name, keys] of INDEXES) {
@@ -1211,15 +1257,36 @@ async function latestTsOf(envIds) {
 const RESULT_TTL_MS = 60_000;
 const resultCache = new Map(); // key → { at, value: Promise }
 const clearResults = () => resultCache.clear();
+const RESULT_MAX = 30;
 function memo(name, user, args, fn) {
+  // CSV detail rows are big (~25 MB heap each) and fetched once → never kept.
+  if (args?.detail) return fn();
+  const now = Date.now();
+  // Expired results were kept until 100 piled up → drop them on every call so memory goes back down.
+  for (const [k, v] of resultCache) if (now - v.at >= RESULT_TTL_MS) resultCache.delete(k);
   const key = `${name}|${user.id}|${JSON.stringify(args)}`;
   const hit = resultCache.get(key);
-  if (hit && Date.now() - hit.at < RESULT_TTL_MS) return hit.value;
+  if (hit) return hit.value;
   const value = fn();
-  resultCache.set(key, { at: Date.now(), value });
+  resultCache.set(key, { at: now, value });
   value.catch(() => resultCache.delete(key));
-  if (resultCache.size > 100) resultCache.delete(resultCache.keys().next().value);
+  while (resultCache.size > RESULT_MAX) resultCache.delete(resultCache.keys().next().value);
   return value;
+}
+
+/** CSV exports load every row of the range → at most 2 at a time, the rest wait their turn. */
+const EXPORT_SLOTS = 2;
+let exportsRunning = 0;
+const exportWaiters = [];
+async function exportSlot(fn) {
+  if (exportsRunning >= EXPORT_SLOTS) await new Promise((resolve) => exportWaiters.push(resolve));
+  exportsRunning += 1;
+  try {
+    return await fn();
+  } finally {
+    exportsRunning -= 1;
+    exportWaiters.shift()?.();
+  }
 }
 
 // ── Daily stats summary ───────────────────────────────────────────────────
@@ -1359,7 +1426,8 @@ function warmDaily() {
   const run = async () => {
     try {
       const today = istDay(new Date());
-      const days = dayList(istDay(new Date(Date.now() - WARM_DAYS * DAY_MS)), today).filter((d) => d < today);
+      // Whole history (so "all dates" adds up saved days). Old days rebuild rarely (staleDays) → cheap after the first run.
+      const days = dayList(await firstDay(), today).filter((d) => d < today);
       await buildDays(await staleDays(days));
     } catch (e) {
       console.warn(`[stats] warm failed: ${e.message}`);
@@ -1382,10 +1450,11 @@ async function staleDays(days) {
   const at = new Map(marks.filter((m) => m.v === DAILY_VER).map((m) => [m.day, m.built_at.getTime()]));
   const now = Date.now();
   const recent = istDay(new Date(now - 3 * DAY_MS));
+  const month = istDay(new Date(now - WARM_DAYS * DAY_MS)); // older than 30 days → weekly rebuild is enough
   return days.filter((d) => {
     const t = at.get(d);
     if (t == null) return true;
-    return now - t > (d >= recent ? 10 * 60_000 : DAY_MS);
+    return now - t > (d >= recent ? 10 * 60_000 : d >= month ? DAY_MS : 7 * DAY_MS);
   });
 }
 
@@ -1413,12 +1482,13 @@ async function dropDaysOf(keys) {
 
 /** Stats from saved days (+ today live). null = can't use the summary for this ask → caller counts live. */
 async function statsFromDaily({ from, to, client }, user) {
-  if (!from) return null;
   const s = await scope(user.id);
   if (s.member) return null;
   const today = istDay(new Date());
+  // All dates = first capture day → today (saved days, kept ready by warmDaily).
+  if (!from) [from, to] = [await firstDay(), today];
   const days = dayList(from, to ?? from);
-  if (days.length > 400) return null;
+  if (days.length > 2000) return null;
   const past = days.filter((d) => d < today);
   const [missing, stale] = await Promise.all([missingDays(past), staleDays(past)]);
   // Many days never built → answer live this time, build them in the background for next time.
@@ -1461,6 +1531,8 @@ export const mongoRepo = {
     db = client.db();
     await db.command({ ping: 1 });
     console.log(`[repo] mongo — db "${db.databaseName}"`);
+    ensureIndexes(); // background: never blocks startup (lost in merge a9548f2, restored)
+    warmDaily(); // saved daily stats, whole history (background)
     // Ensure alerts indexes (idempotent: no-op if they already exist).
     mongoRepo.alerts.ensureIndexes().catch((e) => console.warn(`[alerts] ensureIndexes: ${e.message}`));
   },
@@ -1838,6 +1910,7 @@ export const mongoRepo = {
 
     /** Edit stats over scoped captures in [from, to] (capture day). */
     editStats(f, user) {
+      if (f.detail) return exportSlot(() => mongoRepo.documents.editStatsRaw(f, user));
       return memo('stats', user, f, () => mongoRepo.documents.editStatsRaw(f, user));
     },
     accuracy(f, user) {
@@ -1856,7 +1929,9 @@ export const mongoRepo = {
         .aggregate(rowStages(envIds, { from, to }), { allowDiskUse: true })
         .toArray();
       // Every row counts (same total as the table, 2026-12-04) except images marked invalid. Scans without a result = images with no edits.
-      const stats = computeEditStats(await toDtos(rows), { detail });
+      const dtos = await toDtos(rows);
+      rows.length = 0; // raw rows not needed any more → free them before the (big) stats are built
+      const stats = computeEditStats(dtos, { detail });
       if (detail && stats.rows?.length) await addScanTimings(stats.rows);
       return stats;
     },
@@ -1867,7 +1942,7 @@ export const mongoRepo = {
       const envIds = await scopedEnvIds(user.id, { client });
       if (!envIds.length) return { ...computeAccuracy([], { total: 0 }), view: all ? 'all' : 'edited', autoSkipped: 0, autoIncluded: 0 };
       const [rows, s] = await Promise.all([
-        col('metadata').aggregate(rowStages(envIds, { from, to }), { allowDiskUse: true }).toArray(),
+        rowsFor(envIds, { from, to }, [{ $match: { scan: true, noResult: false, $or: [{ grnUpdated: true }, { grnEdited: true }, { autoApproved: true }] } }]),
         scope(user.id),
       ]);
       // edited = GRN-edited captures only (2026-11-28). all = every GRN-uploaded capture, auto approved included (2026-12-03).
