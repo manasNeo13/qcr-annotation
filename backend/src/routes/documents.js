@@ -9,6 +9,7 @@ import {
   parse, statsQuerySchema,
   updateBodySchema,
 } from '../lib/validation.js';
+import { env } from '../config/env.js';
 import { requireAuth } from '../middleware/auth.js';
 import { requirePerm } from '../middleware/permissions.js';
 import { VIEW_PERMISSIONS } from '../lib/permissions.js';
@@ -114,6 +115,8 @@ async function orderedIdsFor(filter, user) {
 
 /** Prev/next within the current list filter. */
 router.get('/:id/neighbors', canView, async (req, res) => {
+  // Paused (heavy query on every capture open). Old browser tabs still call it → empty answer, no DB.
+  if (!env.EXTRAS_ON) return res.json({ prevId: null, nextId: null, index: -1, total: 0 });
   const { page: _p, pageSize: _s, ...filter } = parse(neighborsQuerySchema, req.query);
   const ids = await orderedIdsFor(filter, req.user);
   const i = ids.indexOf(req.params.id);
@@ -130,6 +133,7 @@ router.get('/:id/neighbors', canView, async (req, res) => {
  * arrive on top (newest-first list). GET /documents/at?n=501&<list filter>
  */
 router.get('/at', canView, async (req, res) => {
+  if (!env.EXTRAS_ON) throw new HttpError(503, 'Jump by number is paused for now');
   const { n: raw, ...q } = req.query;
   const n = Number(raw);
   const { page: _p, pageSize: _s, ...filter } = parse(neighborsQuerySchema, q);
@@ -141,9 +145,13 @@ router.get('/at', canView, async (req, res) => {
 });
 
 router.get('/:id', canView, async (req, res) => {
+  const t0 = Date.now();
   const doc = await repo.documents.get(req.params.id, req.user);
+  const t1 = Date.now();
   if (!doc) throw notFound('Document');
-  res.json(await presentOne(doc));
+  const out = await presentOne(doc);
+  console.log(`[api] capture ${req.params.id}: db ${t1 - t0}ms, video frames ${Date.now() - t1}ms`);
+  res.json(out);
 });
 
 router.patch('/:id', requirePerm('edit_capture'), async (req, res) => {

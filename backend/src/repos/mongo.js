@@ -65,9 +65,31 @@ const FULL_MS = 15 * 60_000;
  * 2 requests can have 2 owners). Shared, cached 1 min. Refresh reads only docs assigned since last read
  * (assigned_at); owner MOVES go through clearAccessCache() → full re-read.
  */
+/**
+ * Put a fresh list read in the cache. Request (force false): in right away, like before.
+ * Background refresh (force true): old list keeps answering until the new one is ready → no request waits.
+ */
+function swapIn(force, next, ready, get, set) {
+  if (force && get()) {
+    ready.then(() => set(next), () => {}); // failed → old list stays, retried next round
+    return ready;
+  }
+  set(next);
+  ready.catch(() => get() === next && set(null));
+  return ready;
+}
+
+/** Keep the shared access lists warm: re-read every 45 s in the background (cache lives 60 s). */
+function warmAccess() {
+  const run = () =>
+    Promise.all([owners(true), envRows(true), scanEnvs(true)]).catch((e) => console.warn(`[repo] access warm failed: ${e.message}`));
+  run();
+  setInterval(run, 45_000).unref();
+}
+
 let ownerCache = null; // { at, fullAt, since: Date | null, map: Map | null, ready: Promise<Map> }
-function owners() {
-  if (ownerCache && Date.now() - ownerCache.at < ACCESS_TTL_MS) return ownerCache.ready;
+function owners(force = false) {
+  if (!force && ownerCache && Date.now() - ownerCache.at < ACCESS_TTL_MS) return ownerCache.ready;
   const prev = ownerCache && Date.now() - ownerCache.fullAt < FULL_MS ? ownerCache : null;
   const next = { at: Date.now(), fullAt: prev ? prev.fullAt : Date.now(), since: null, map: null, ready: null };
   next.ready = (prev ? prev.ready : Promise.resolve(null))
@@ -87,9 +109,7 @@ function owners() {
       next.map = m;
       return m;
     });
-  ownerCache = next;
-  next.ready.catch(() => (ownerCache = null));
-  return next.ready;
+  return swapIn(force, next, next.ready, () => ownerCache, (v) => (ownerCache = v));
 }
 
 /**
@@ -97,8 +117,8 @@ function owners() {
  * Shared, cached 1 min; refresh reads only new docs (_id order); whole collection again every 15 min.
  */
 let envCache = null; // { at, fullAt, lastId, list, ready: Promise<list> }
-function envRows() {
-  if (envCache && Date.now() - envCache.at < ACCESS_TTL_MS) return envCache.ready;
+function envRows(force = false) {
+  if (!force && envCache && Date.now() - envCache.at < ACCESS_TTL_MS) return envCache.ready;
   const prev = envCache && Date.now() - envCache.fullAt < FULL_MS ? envCache : null;
   const next = { at: Date.now(), fullAt: prev ? prev.fullAt : Date.now(), lastId: null, list: null, ready: null };
   next.ready = (prev ? prev.ready : Promise.resolve(null))
@@ -115,9 +135,7 @@ function envRows() {
       next.list = [...(prev?.list ?? []), ...add];
       return next.list;
     });
-  envCache = next;
-  next.ready.catch(() => (envCache = null));
-  return next.ready;
+  return swapIn(force, next, next.ready, () => envCache, (v) => (envCache = v));
 }
 
 /**
@@ -126,8 +144,8 @@ function envRows() {
  */
 const SCAN_FULL_MS = 15 * 60_000;
 let scanCache = null; // { at, fullAt, lastId, map: Map<env, client>, rows: Promise<{ env, client }[]> }
-function scanEnvs() {
-  if (scanCache && Date.now() - scanCache.at < ACCESS_TTL_MS) return scanCache.rows;
+function scanEnvs(force = false) {
+  if (!force && scanCache && Date.now() - scanCache.at < ACCESS_TTL_MS) return scanCache.rows;
   const prev = scanCache && Date.now() - scanCache.fullAt < SCAN_FULL_MS ? scanCache : null;
   const next = { at: Date.now(), fullAt: prev ? prev.fullAt : Date.now(), lastId: null, map: null, rows: null };
   next.rows = (prev ? prev.rows : Promise.resolve(null))
@@ -148,9 +166,7 @@ function scanEnvs() {
       next.map = m;
       return [...m].map(([env, client]) => ({ env, client }));
     });
-  scanCache = next;
-  next.rows.catch(() => (scanCache = null));
-  return next.rows;
+  return swapIn(force, next, next.rows, () => scanCache, (v) => (scanCache = v));
 }
 
 /** Client key of a capture: environment.client_name trimmed + lowercased; '' = no client. */
@@ -828,9 +844,12 @@ async function getRow(key) {
 
 /** Row the user may open (404 otherwise). */
 async function accessibleRaw(userId, key) {
+  const t0 = Date.now();
   const raw = await getRaw(key);
+  const t1 = Date.now();
   if (!raw) throw new HttpError(404, 'Document not found');
   await assertCanAccess(userId, raw.env);
+  console.log(`[repo] open ${key}: row lookup ${t1 - t0}ms, access check ${Date.now() - t1}ms`);
   // Split team member: request owned by someone else → hidden.
   if (raw.assignee != null && String(raw.assignee) !== String(userId) && (await scope(userId)).member) {
     throw new HttpError(404, 'Document not found');
@@ -1085,6 +1104,8 @@ async function rebuildAccuracy(client) {
 /** Rebuild that capture's client's accuracy docs a little later (many clicks / one upload → one rebuild). */
 function scheduleAccuracy(envIdOrClient, { isClient = false } = {}) {
   clearResults();
+  // Paused with the other heavy extras: reads the client's whole history after every approve. Page uses accuracy_daily.
+  if (!env.EXTRAS_ON) return;
   const run = async () => {
     const client = isClient ? envIdOrClient : (await scanEnvs()).find((x) => x.env === envIdOrClient)?.client;
     if (client == null) return;
@@ -1220,10 +1241,11 @@ const INDEXES = [
   ['metadata', { env_id: 1 }],
   ['metadata', { request_id: 1 }],
   ['metadata', { assigned_day: 1 }],
-  ['session_results', { metadata_id: 1 }],
+  // session_results.metadata_id: already there as a UNIQUE index (made by the pipeline) → not asked again.
   ['environment', { env_id: 1 }],
   ['environment', { client_name: 1 }],
   ['stats_daily', { day: 1 }],
+  ['accuracy_daily', { day: 1 }],
   ['metadata', { assigned_at: 1 }],
 ];
 async function ensureIndexes() {
@@ -1257,13 +1279,15 @@ const RESULT_TTL_MS = 60_000;
 const resultCache = new Map(); // key → { at, value: Promise }
 const clearResults = () => resultCache.clear();
 const RESULT_MAX = 30;
-function memo(name, user, args, fn) {
+async function memo(name, user, args, fn) {
   // CSV detail rows are big (~25 MB heap each) and fetched once → never kept.
   if (args?.detail) return fn();
+  // NHQ users all see everything → one shared answer for all of them (others: per user, own scope).
+  const who = (await scope(user.id)).superAdmin ? 'nhq' : user.id;
   const now = Date.now();
   // Expired results were kept until 100 piled up → drop them on every call so memory goes back down.
   for (const [k, v] of resultCache) if (now - v.at >= RESULT_TTL_MS) resultCache.delete(k);
-  const key = `${name}|${user.id}|${JSON.stringify(args)}`;
+  const key = `${name}|${who}|${JSON.stringify(args)}`;
   const hit = resultCache.get(key);
   if (hit) return hit.value;
   const value = fn();
@@ -1349,6 +1373,32 @@ async function envClientMap() {
   return m;
 }
 
+/**
+ * A row belongs to the day of its newest capture. Reused request ids (junk) can have newer docs on a later
+ * day → that row is counted there, not here (else it'd be counted on every day it touched).
+ */
+async function keepOwnDay(rows, day) {
+  const end = istWindow(day, day).end;
+  const keys = rows.map((r) => r._id);
+  const later = new Set();
+  for (let i = 0; i < keys.length; i += 1000) {
+    const part = keys.slice(i, i + 1000);
+    const docs = await col('metadata')
+      .find(
+        {
+          $and: [
+            { $or: [{ request_id: { $in: part } }, { env_id: { $in: part } }] },
+            { $or: [{ timestamp: { $gt: end } }, { started_at: { $gt: end } }] },
+          ],
+        },
+        { projection: { _id: 0, request_id: 1, env_id: 1 } },
+      )
+      .toArray();
+    for (const d of docs) later.add(rowKeyOf(d));
+  }
+  return rows.filter((r) => !later.has(r._id));
+}
+
 /** Count one past day for every client and save it. */
 const building = new Map(); // day → Promise
 function buildDay(day) {
@@ -1358,27 +1408,7 @@ function buildDay(day) {
       col('metadata').aggregate(rowStages(undefined, { from: day, to: day }), { allowDiskUse: true }).toArray(),
       envClientMap(),
     ]);
-    // A row belongs to the day of its newest capture. Reused request ids (junk) can have newer docs on a later
-    // day → that row is counted there, not here (else it'd be counted on every day it touched).
-    const end = istWindow(day, day).end;
-    const keys = rows.map((r) => r._id);
-    const later = new Set();
-    for (let i = 0; i < keys.length; i += 1000) {
-      const part = keys.slice(i, i + 1000);
-      const docs = await col('metadata')
-        .find(
-          {
-            $and: [
-              { $or: [{ request_id: { $in: part } }, { env_id: { $in: part } }] },
-              { $or: [{ timestamp: { $gt: end } }, { started_at: { $gt: end } }] },
-            ],
-          },
-          { projection: { _id: 0, request_id: 1, env_id: 1 } },
-        )
-        .toArray();
-      for (const d of docs) later.add(rowKeyOf(d));
-    }
-    const kept = rows.filter((r) => !later.has(r._id));
+    const kept = await keepOwnDay(rows, day);
     rows.length = 0;
     rows.push(...kept);
     const dtos = await toDtos(rows);
@@ -1406,13 +1436,17 @@ function buildDay(day) {
 
 /** Build days one at a time (keeps the DB calm). Errors logged, never thrown. */
 let queue = Promise.resolve();
-function buildDays(days) {
+function buildDays(days, kind = 'stats') {
+  const acc = kind === 'acc';
   queue = queue.then(async () => {
     for (const d of days) {
       try {
-        if ((await staleDays([d])).length) await buildDay(d); // may be built already by an earlier queued batch
+        // may be built already by an earlier queued batch
+        if (acc) {
+          if ((await staleDays([d], ACC_DAILY, ACC_DAILY_VER)).length) await buildAccDay(d);
+        } else if ((await staleDays([d])).length) await buildDay(d);
       } catch (e) {
-        console.warn(`[stats] build ${d} failed: ${e.message}`);
+        console.warn(`[${acc ? 'accuracy' : 'stats'}] build ${d} failed: ${e.message}`);
       }
     }
   });
@@ -1428,6 +1462,7 @@ function warmDaily() {
       // Whole history (so "all dates" adds up saved days). Old days rebuild rarely (staleDays) → cheap after the first run.
       const days = dayList(await firstDay(), today).filter((d) => d < today);
       await buildDays(await staleDays(days));
+      await buildDays(await staleDays(days, ACC_DAILY, ACC_DAILY_VER), 'acc');
     } catch (e) {
       console.warn(`[stats] warm failed: ${e.message}`);
     }
@@ -1437,16 +1472,16 @@ function warmDaily() {
 }
 
 /** Days never built (or built by an older version) → can't answer from saved data. */
-async function missingDays(days) {
-  const marks = await col(DAILY).find({ _id: { $in: days.map((d) => `${d}|${BUILT}`) } }, { projection: { v: 1, day: 1 } }).toArray();
-  const ok = new Set(marks.filter((m) => m.v === DAILY_VER).map((m) => m.day));
+async function missingDays(days, name = DAILY, ver = DAILY_VER) {
+  const marks = await col(name).find({ _id: { $in: days.map((d) => `${d}|${BUILT}`) } }, { projection: { v: 1, day: 1 } }).toArray();
+  const ok = new Set(marks.filter((m) => m.v === ver).map((m) => m.day));
   return days.filter((d) => !ok.has(d));
 }
 
 /** Days needing a (re)build: missing, old version, or too old for how recent the day is. */
-async function staleDays(days) {
-  const marks = await col(DAILY).find({ _id: { $in: days.map((d) => `${d}|${BUILT}`) } }).toArray();
-  const at = new Map(marks.filter((m) => m.v === DAILY_VER).map((m) => [m.day, m.built_at.getTime()]));
+async function staleDays(days, name = DAILY, ver = DAILY_VER) {
+  const marks = await col(name).find({ _id: { $in: days.map((d) => `${d}|${BUILT}`) } }, { projection: { v: 1, day: 1, built_at: 1 } }).toArray();
+  const at = new Map(marks.filter((m) => m.v === ver).map((m) => [m.day, m.built_at.getTime()]));
   const now = Date.now();
   const recent = istDay(new Date(now - 3 * DAY_MS));
   const month = istDay(new Date(now - WARM_DAYS * DAY_MS)); // older than 30 days → weekly rebuild is enough
@@ -1476,7 +1511,10 @@ async function dropDaysOf(keys) {
     const t = d.timestamp ?? d.started_at;
     if (t instanceof Date) days.add(istDay(t));
   }
-  if (days.size) await col(DAILY).deleteMany({ day: { $in: [...days] } });
+  if (days.size) {
+    const day = { $in: [...days] };
+    await Promise.all([col(DAILY).deleteMany({ day }), col(ACC_DAILY).deleteMany({ day })]);
+  }
 }
 
 /** Stats from saved days (+ today live). null = can't use the summary for this ask → caller counts live. */
@@ -1518,6 +1556,120 @@ async function statsFromDaily({ from, to, client }, user) {
   return mergeStats(parts);
 }
 
+// ── Daily accuracy summary ────────────────────────────────────────────────
+/**
+ * Accuracy saved per (IST capture day, client) in `accuracy_daily`, same rules as `stats_daily`:
+ * today always live, past days built on first ask, refreshed when old, dropped on edit / approve / invalid (that day)
+ * and GRN upload (all days). Each doc holds up to ACC_PART small entries (one per GRN capture), not totals:
+ * the page also needs per-capture error lists and both views (GRN edited / all GRN updated), and scoring
+ * saved entries in memory takes milliseconds — the slow part was reading the captures.
+ * (The older `accuracy` collection = blocks of 200 in approval order, per client: can't answer a date range.)
+ */
+const ACC_DAILY = 'accuracy_daily';
+const ACC_DAILY_VER = 1; // bump when accEntry / accuracyItem shape changes → old docs rebuilt
+const ACC_PART = 500;
+/** Only rows the Accuracy page can use (GRN uploaded / GRN edited / auto approved new scans). */
+const ACC_TAIL = [{ $match: { scan: true, noResult: false, $or: [{ grnUpdated: true }, { grnEdited: true }, { autoApproved: true }] } }];
+
+/** Raw row → entry: flags for both views + scored item when approved (approver kept as id, named on read). */
+function accEntry(r, client) {
+  const ok = isApprovedRow(r);
+  return { u: !!r.grnUpdated, e: !!r.grnEdited, a: !!r.autoApproved, i: !!r.invalid, ok, client, item: ok ? accuracyItem(r, client, null) : null };
+}
+
+/** Entries → Accuracy page answer. edited = GRN-edited captures only; all = every GRN-uploaded capture (auto incl.). */
+function accuracyFromEntries(entries, view, names) {
+  const all = view === 'all';
+  const inView = entries.filter((x) => (all ? x.u : x.e));
+  const pool = inView.filter((x) => !x.i); // image marked invalid → not scored
+  const approved = pool.filter((x) => x.ok);
+  // Auto approved, operator changed nothing → scan = GRN on all fields, nothing to score; count only.
+  const autoSkipped = all ? 0 : entries.filter((x) => !x.e && x.a && x.ok).length;
+  const autoIncluded = all ? approved.filter((x) => x.a).length : 0;
+  const items = approved.map((x) => (x.item.by === 'Auto' ? x.item : { ...x.item, by: names?.get(String(x.item.by)) ?? String(x.item.by) }));
+  return {
+    ...computeAccuracy(items, { total: pool.length }),
+    view: all ? 'all' : 'edited',
+    autoSkipped,
+    autoIncluded,
+    invalidSkipped: inView.length - pool.length,
+  };
+}
+
+/** Build one past day's accuracy entries for every client and save them. */
+const accBuilding = new Map(); // day → Promise
+function buildAccDay(day) {
+  if (accBuilding.has(day)) return accBuilding.get(day);
+  const job = (async () => {
+    const [raw, clientOf] = await Promise.all([
+      col('metadata').aggregate([...rowStages(undefined, { from: day, to: day }), ...ACC_TAIL], { allowDiskUse: true }).toArray(),
+      envClientMap(),
+    ]);
+    const rows = await keepOwnDay(raw, day);
+    const byClient = new Map();
+    for (const r of rows) {
+      const c = clientOf.get(r.env);
+      if (c === undefined) continue; // outside every scope
+      (byClient.get(c) ?? byClient.set(c, []).get(c)).push(accEntry(r, c));
+    }
+    const now = new Date();
+    const docs = [];
+    for (const [client, list] of byClient) {
+      for (let i = 0, n = 0; i < list.length; i += ACC_PART, n += 1) {
+        docs.push({ _id: `${day}|${client}|${n}`, day, client, v: ACC_DAILY_VER, entries: list.slice(i, i + ACC_PART), built_at: now });
+      }
+    }
+    await col(ACC_DAILY).deleteMany({ day });
+    try {
+      await col(ACC_DAILY).insertMany([...docs, { _id: `${day}|${BUILT}`, day, client: BUILT, v: ACC_DAILY_VER, built_at: now }], { ordered: false });
+    } catch (e) {
+      if (e.code !== 11000) throw e; // another server built the same day at once
+    }
+  })().finally(() => accBuilding.delete(day));
+  accBuilding.set(day, job);
+  return job;
+}
+
+/** Accuracy from saved days (+ today live). null = can't use the summary this time → caller counts live. */
+async function accuracyFromDaily({ from, to, client, view }, user) {
+  const s = await scope(user.id);
+  if (s.member) return null;
+  const today = istDay(new Date());
+  if (!from) [from, to] = [await firstDay(), today];
+  const days = dayList(from, to ?? from);
+  if (days.length > 2000) return null;
+  const past = days.filter((d) => d < today);
+  const [missing, stale] = await Promise.all([missingDays(past, ACC_DAILY, ACC_DAILY_VER), staleDays(past, ACC_DAILY, ACC_DAILY_VER)]);
+  // Many days never built → answer live this time, build them in the background for next time.
+  if (missing.length > 3) {
+    buildDays(stale, 'acc');
+    return null;
+  }
+  for (const d of missing) await buildAccDay(d);
+  const old = stale.filter((d) => !missing.includes(d));
+  if (old.length) buildDays(old, 'acc');
+
+  const pick = client ? (client === NONE_KEY ? '' : clientKey(client)) : null;
+  const allowed = (c) => (pick != null ? c === pick : true) && (s.superAdmin || s.clientKeys?.has(c));
+  const entries = [];
+  if (past.length) {
+    const docs = await col(ACC_DAILY).find({ day: { $in: past }, client: { $ne: BUILT } }, { projection: { client: 1, entries: 1 } }).toArray();
+    for (const d of docs) if (allowed(d.client)) for (const x of d.entries ?? []) entries.push(x);
+  }
+  if (days.includes(today)) {
+    const envIds = await scopedEnvIds(user.id, { client });
+    if (envIds.length) {
+      const clientOf = new Map(s.rows.map((x) => [x.env, x.client]));
+      const rows = await col('metadata')
+        .aggregate([...rowStages(envIds, { from: today, to: today }), ...ACC_TAIL], { allowDiskUse: true })
+        .toArray();
+      for (const r of rows) entries.push(accEntry(r, clientOf.get(r.env) ?? ''));
+    }
+  }
+  const names = entries.some((x) => x.ok && x.item.by !== 'Auto') ? await userNames() : null;
+  return accuracyFromEntries(entries, view, names);
+}
+
 // ── Repo ─────────────────────────────────────────────────────────────────
 export const mongoRepo = {
   name: 'mongo',
@@ -1531,7 +1683,8 @@ export const mongoRepo = {
     await db.command({ ping: 1 });
     console.log(`[repo] mongo — db "${db.databaseName}"`);
     ensureIndexes(); // background: never blocks startup
-    warmDaily(); // saved daily stats, whole history (background)
+    warmAccess(); // shared "who sees what" lists always ready → first page loads don't wait ~3 s
+    if (env.EXTRAS_ON) warmDaily(); // saved daily stats, whole history (background). Paused by default.
 
   },
   async close() {
@@ -1936,13 +2089,12 @@ export const mongoRepo = {
 
     /** Accuracy page: approved new scans in [from, to] → Model / GRN vs approved values (lib/accuracy.js). */
     async accuracyRaw({ from, to, client, view = 'edited' }, user) {
+      const fast = await accuracyFromDaily({ from, to, client, view }, user);
+      if (fast) return fast;
       const all = view === 'all';
       const envIds = await scopedEnvIds(user.id, { client });
       if (!envIds.length) return { ...computeAccuracy([], { total: 0 }), view: all ? 'all' : 'edited', autoSkipped: 0, autoIncluded: 0 };
-      const [rows, s] = await Promise.all([
-        rowsFor(envIds, { from, to }, [{ $match: { scan: true, noResult: false, $or: [{ grnUpdated: true }, { grnEdited: true }, { autoApproved: true }] } }]),
-        scope(user.id),
-      ]);
+      const [rows, s] = await Promise.all([rowsFor(envIds, { from, to }, ACC_TAIL), scope(user.id)]);
       // edited = GRN-edited captures only (2026-11-28). all = every GRN-uploaded capture, auto approved included (2026-12-03).
       const inView = rows.filter((r) => r.scan && !r.noResult && (all ? r.grnUpdated : r.grnEdited));
       const pool = inView.filter((r) => !r.invalid); // image marked invalid → not scored
@@ -2258,7 +2410,7 @@ export const mongoRepo = {
 
 
 // Writes → clear cached stats/accuracy again once done (a stats call that ran during the write may have cached old numbers),
-// and drop saved daily stats they touch (edit / approve → that capture's day; GRN upload / backfill → every day).
+// and drop saved daily stats + daily accuracy they touch (edit / approve → that capture's day; GRN upload / backfill → every day).
 for (const name of ['approve', 'update', 'setInvalid', 'upsertGrnData', 'backfillApprovals']) {
   const fn = mongoRepo.documents[name];
   mongoRepo.documents[name] = async function (...args) {
@@ -2267,7 +2419,7 @@ for (const name of ['approve', 'update', 'setInvalid', 'upsertGrnData', 'backfil
     } finally {
       try {
         if (name === 'approve' || name === 'update' || name === 'setInvalid') await dropDaysOf([String(args[0])]);
-        else if (name === 'upsertGrnData' || !args[0]?.dry) await col(DAILY).deleteMany({});
+        else if (name === 'upsertGrnData' || !args[0]?.dry) await Promise.all([col(DAILY).deleteMany({}), col(ACC_DAILY).deleteMany({})]);
       } catch (e) {
         console.warn(`[stats] drop saved days failed: ${e.message}`);
       }

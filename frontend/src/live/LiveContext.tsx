@@ -13,6 +13,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ApiError, request, USE_MOCK } from '../api/client';
 import { useQueryClient } from '@tanstack/react-query';
+import { useLocation } from 'react-router-dom';
 import { useAccess } from '../auth/useAccess';
 import { refreshLists } from './refresh';
 
@@ -60,7 +61,10 @@ interface PollResult {
 
 export function LiveProvider({ children }: { children: ReactNode }) {
   const { canAny, loading } = useAccess();
-  const enabled = !USE_MOCK && !loading && canAny('view_documents', 'view_annotation');
+  // Only list pages (Filter Table, Annotation) need live news → no calls on capture / stats / users pages.
+  const { pathname } = useLocation();
+  const onList = pathname === '/documents' || pathname.startsWith('/annotation');
+  const enabled = onList && !USE_MOCK && !loading && canAny('view_documents', 'view_annotation');
 
   const [status, setStatus] = useState<LiveStatus>('connecting');
   const [pending, setPending] = useState<LiveEvent[]>([]);

@@ -156,6 +156,10 @@ async function tick() {
  * → new captures + edited captures since then; `stale` = gap we can't fill (browser reloads lists).
  */
 export async function poll(req, res) {
+  // Paused: no DB poller. Browsers get an empty answer and are told to ask again in 10 min.
+  if (!env.EXTRAS_ON) {
+    return res.set('Cache-Control', 'no-store').json({ now: Date.now(), interval: 10 * 60_000, events: [], updated: [], changed: false, stale: false });
+  }
   lastPoll = Date.now();
   ensureRunning();
   const since = Number(req.query.since) || 0;

@@ -58,6 +58,9 @@ import { INVALID_REASONS } from '../utils/invalid';
 import { metadataSchema } from '../utils/validation';
 import { colors } from '../theme';
 
+/** Prev/next + number jump: paused for prod speed (2026-12-22). true = back on (backend needs ENABLE_EXTRAS=1). */
+const NAV_ON = false;
+
 const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
 const MOD = isMac ? '⌘' : 'Ctrl';
 
@@ -387,6 +390,7 @@ function DocumentDetail({ id }: { id: string }) {
   const { data: nav } = useQuery({
     queryKey: ['neighbors', id, filter],
     queryFn: () => api.getNeighbors(id, filter),
+    enabled: NAV_ON,
   });
   useEffect(() => {
     navRef.current = nav;
@@ -395,6 +399,7 @@ function DocumentDetail({ id }: { id: string }) {
   // Warm next/prev capture + their neighbors so stepping feels instant.
   const filterKey = JSON.stringify(filter);
   useEffect(() => {
+    if (!NAV_ON) return;
     const f = JSON.parse(filterKey);
     for (const nid of [nav?.nextId, nav?.prevId]) {
       if (!nid) continue;
@@ -569,7 +574,7 @@ function DocumentDetail({ id }: { id: string }) {
     [vals, blanks],
   );
 
-  const navBox = (
+  const navBox = !NAV_ON ? null : (
     <Box
       role="navigation"
       aria-label="Capture navigation"

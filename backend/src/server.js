@@ -20,6 +20,24 @@ app.disable('x-powered-by');
 app.set('trust proxy', 1);
 app.use(cors({ exposedHeaders: [RENEW_HEADER] })); // Bearer-token auth, no cookies → any origin OK
 app.use(express.json({ limit: '1mb' }));
+// Request log: method, path, status, time taken, user. Health check (Docker, every 30s) left out.
+app.use((req, res, next) => {
+  const start = process.hrtime.bigint();
+  const url = req.originalUrl.slice(0, 300);
+  if (url.includes('/api/health')) return next();
+  let logged = false;
+  const log = (aborted) => {
+    if (logged) return;
+    logged = true;
+    const ms = Number(process.hrtime.bigint() - start) / 1e6;
+    const who = req.user?.email || req.user?.id || '-';
+    const tag = ms >= 3000 ? ' SLOW' : '';
+    console.log(`[api] ${req.method} ${url} ${aborted ? 'ABORTED' : res.statusCode} ${ms.toFixed(0)}ms user=${who}${tag}`);
+  };
+  res.on('finish', () => log(false));
+  res.on('close', () => log(!res.writableFinished));
+  next();
+});
 // API = per-user, token-bearing data → never cache. A cached 304 replays an old X-Session-Token
 // header, which the client stores as a "renewed" token → expired session right after login.
 app.set('etag', false);

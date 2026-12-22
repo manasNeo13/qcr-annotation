@@ -56,6 +56,8 @@ export interface StreamPlayerHandle {
 type St = 'wait' | 'ok' | 'bad';
 /** Start playing once this many frames (from the start) have loaded; the rest join while it plays. */
 const START_AFTER = 4;
+/** Frames downloading at the same time. */
+const LOAD_AT_ONCE = 4;
 
 /**
  * full / onFullChange: optional controlled full screen (stays open across captures).
@@ -83,20 +85,34 @@ const StreamPlayer = forwardRef<
   const ready = allDone || head >= Math.min(START_AFTER, frames.length);
   const goodKey = good.join(',');
 
-  // Load frames (browser fetches a few at a time, roughly in order).
+  // Load frames in order, LOAD_AT_ONCE at a time: first ones show fast, rest fill in behind.
+  // Leaving the capture stops the queue (no wasted downloads).
   useEffect(() => {
     let live = true;
     setSt(frames.map(() => 'wait'));
     setIdx(0);
     const mark = (i: number, v: St) => live && setSt((a) => (a[i] === v ? a : a.map((x, j) => (j === i ? v : x))));
-    frames.forEach((src, i) => {
-      const img = new Image();
-      img.onload = () => mark(i, 'ok');
-      img.onerror = () => mark(i, 'bad');
-      img.src = src;
-    });
+    let next = 0;
+    const loading = new Set<HTMLImageElement>();
+    const pump = () => {
+      while (live && loading.size < LOAD_AT_ONCE && next < frames.length) {
+        const i = next++;
+        const img = new Image();
+        const end = (v: St) => {
+          loading.delete(img);
+          mark(i, v);
+          pump();
+        };
+        img.onload = () => end('ok');
+        img.onerror = () => end('bad');
+        loading.add(img);
+        img.src = frames[i];
+      }
+    };
+    pump();
     return () => {
       live = false;
+      for (const img of loading) img.src = ''; // cancel downloads still running
     };
   }, [frames]);
 
