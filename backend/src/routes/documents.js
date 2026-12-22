@@ -9,7 +9,6 @@ import {
   parse, statsQuerySchema,
   updateBodySchema,
 } from '../lib/validation.js';
-import { env } from '../config/env.js';
 import { requireAuth } from '../middleware/auth.js';
 import { requirePerm } from '../middleware/permissions.js';
 import { VIEW_PERMISSIONS } from '../lib/permissions.js';
@@ -46,6 +45,13 @@ router.get('/', requirePerm('view_documents'), async (req, res) => {
   const query = parse(listQuerySchema, req.query);
   const { items, total, counts } = await repo.documents.list(query, req.user);
   res.json({ items: items.map(present), total, page: query.page, pageSize: query.pageSize, counts });
+});
+
+/** Status tab counts for a list filter (heavy → separate call, cached 1 min). The list itself may answer counts: null. */
+router.get('/counts', requirePerm('view_documents'), async (req, res) => {
+  const query = parse(listQuerySchema, req.query);
+  if (repo.documents.counts) return res.json(await repo.documents.counts(query, req.user));
+  res.json((await repo.documents.list(query, req.user)).counts);
 });
 
 /** Calendar dots: captures per IST day in [from, to] + latest day with data. */
@@ -115,8 +121,6 @@ async function orderedIdsFor(filter, user) {
 
 /** Prev/next within the current list filter. */
 router.get('/:id/neighbors', canView, async (req, res) => {
-  // Paused (heavy query on every capture open). Old browser tabs still call it → empty answer, no DB.
-  if (!env.EXTRAS_ON) return res.json({ prevId: null, nextId: null, index: -1, total: 0 });
   const { page: _p, pageSize: _s, ...filter } = parse(neighborsQuerySchema, req.query);
   const ids = await orderedIdsFor(filter, req.user);
   const i = ids.indexOf(req.params.id);
@@ -133,7 +137,6 @@ router.get('/:id/neighbors', canView, async (req, res) => {
  * arrive on top (newest-first list). GET /documents/at?n=501&<list filter>
  */
 router.get('/at', canView, async (req, res) => {
-  if (!env.EXTRAS_ON) throw new HttpError(503, 'Jump by number is paused for now');
   const { n: raw, ...q } = req.query;
   const n = Number(raw);
   const { page: _p, pageSize: _s, ...filter } = parse(neighborsQuerySchema, q);

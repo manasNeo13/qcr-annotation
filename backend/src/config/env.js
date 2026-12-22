@@ -60,7 +60,7 @@ export const env = {
   AZURE_STORAGE_KEY: process.env.AZURE_STORAGE_KEY || '',
   AZURE_STORAGE_CONTAINER: process.env.AZURE_STORAGE_CONTAINER || '',
   SAS_TTL_MINUTES: 10,
-  // Heavy extras paused for prod speed (2026-12-22): prev/next lookup, number jump, live updates,
-  // background daily-stats warmup. ENABLE_EXTRAS=1 in .env turns them back on.
+  // Heavy extras paused for prod speed (2026-12-22): live updates, background daily-stats warmup,
+  // accuracy 200-block rebuild. ENABLE_EXTRAS=1 in .env turns them back on.
   EXTRAS_ON: process.env.ENABLE_EXTRAS === '1',
 };

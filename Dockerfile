@@ -10,7 +10,8 @@ ARG BASE_PATH=
 ARG VITE_API_URL=
 ARG VITE_USE_MOCK=
 ENV BASE_PATH=$BASE_PATH VITE_API_URL=$VITE_API_URL VITE_USE_MOCK=$VITE_USE_MOCK
-RUN npm run build
+# Build only: the type check (tsc, the slow part) runs before each push, not in every image build.
+RUN npx vite build
 
 # ---- runtime: backend API + built frontend ----
 FROM node:22-alpine

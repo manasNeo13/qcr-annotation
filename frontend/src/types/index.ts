@@ -200,7 +200,8 @@ export interface ListResponse {
   total: number;
   page: number;
   pageSize: number;
-  counts: Record<StatusFilter, number>;
+  /** null = plain list answered fast without tab counts → ask api.getCounts. */
+  counts: Record<StatusFilter, number> | null;
 }
 
 export interface User {

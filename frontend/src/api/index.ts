@@ -30,6 +30,7 @@ import type {
   LoginResponse,
   Neighbors,
   StatsFilter,
+  StatusFilter,
   UploadResult,
   ApproveSource,
   InvalidReason,
@@ -71,6 +72,9 @@ const real = {
     }),
 
   listDocuments: (p: ListParams) => request<ListResponse>(`/documents?${pagedQs(p)}`),
+
+  /** Status tab counts for a list filter (when the list answered counts: null). */
+  getCounts: (f: ListFilter) => request<Record<StatusFilter, number>>(`/documents/counts?${filterQs({ ...f, status: 'all' })}`),
 
   /** Edit-stats drill-down. p.changed required. */
   listEdited: (p: ListParams) => request<ListResponse>(`/documents/edited?${pagedQs(p)}`),

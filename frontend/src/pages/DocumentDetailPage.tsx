@@ -58,9 +58,6 @@ import { INVALID_REASONS } from '../utils/invalid';
 import { metadataSchema } from '../utils/validation';
 import { colors } from '../theme';
 
-/** Prev/next + number jump: paused for prod speed (2026-12-22). true = back on (backend needs ENABLE_EXTRAS=1). */
-const NAV_ON = false;
-
 const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
 const MOD = isMac ? '⌘' : 'Ctrl';
 
@@ -151,9 +148,32 @@ function ShortcutsDialog({ open, onClose }: { open: boolean; onClose: () => void
  * "No. 501 / 2,000" — click and type a number to jump there.
  * No. 1 = oldest in the list → numbers don't move when new captures arrive on top.
  */
-function JumpBox({ serial, total, onJump }: { serial: number | null; total: number; onJump: (n: number) => Promise<boolean> }) {
+/**
+ * "No. 501 / 2,780" — click → type a number → jump. Count comes from the list row you opened (no call);
+ * unknown (page reloaded) → first click asks the server once (onNeedTotal).
+ */
+function JumpBox({
+  serial,
+  total,
+  onJump,
+  onNeedTotal,
+}: {
+  serial: number | null;
+  total: number;
+  onJump: (n: number) => Promise<boolean>;
+  onNeedTotal: () => Promise<number | null>;
+}) {
   const [typing, setTyping] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const startTyping = async () => {
+    if (!total) {
+      setBusy(true);
+      const t = await onNeedTotal();
+      setBusy(false);
+      if (!t) return;
+    }
+    setTyping(serial ? String(serial) : '');
+  };
   const submit = async () => {
     const n = Number(typing);
     if (!Number.isInteger(n) || n < 1 || n > total) {
@@ -205,8 +225,8 @@ function JumpBox({ serial, total, onJump }: { serial: number | null; total: numb
       <Box
         component="button"
         type="button"
-        disabled={!total}
-        onClick={() => setTyping(serial ? String(serial) : '')}
+        disabled={busy}
+        onClick={() => void startTyping()}
         sx={{
           fontSize: 13,
           fontWeight: 600,
@@ -219,16 +239,19 @@ function JumpBox({ serial, total, onJump }: { serial: number | null; total: numb
           bgcolor: 'transparent',
           border: 0,
           borderRadius: '6px',
-          cursor: total ? 'text' : 'default',
+          cursor: busy ? 'progress' : 'text',
           fontFamily: 'inherit',
-          '&:hover': total ? { bgcolor: colors.brandSoft, color: colors.brandDark } : undefined,
+          '&:hover': { bgcolor: colors.brandSoft, color: colors.brandDark },
         }}
       >
-        {serial ? `No. ${serial.toLocaleString()} / ${total.toLocaleString()}` : total ? `– / ${total.toLocaleString()}` : '–'}
+        {busy ? 'Finding…' : serial ? `No. ${serial.toLocaleString()} / ${total.toLocaleString()}` : total ? `– / ${total.toLocaleString()}` : 'Go to No.'}
       </Box>
     </Tooltip>
   );
 }
+
+/** Place in the list: No. 1 = oldest capture in the filter. serial 0 = not in this list any more. */
+type NavPos = { serial: number; total: number };
 
 /** Remount per id → typed values / open panels reset on prev/next. */
 export default function DocumentDetailPage() {
@@ -283,7 +306,9 @@ function DocumentDetail({ id }: { id: string }) {
   const [photoTools, setPhotoTools] = useState<HTMLElement | null>(null);
   const canEditCaptures = can('edit_capture');
   // Full-screen photo + video/photos choice stay while stepping through captures.
-  const navState = location.state as { full?: boolean; mode?: 'video' | 'images'; focus?: boolean } | null;
+  const navState = location.state as { full?: boolean; mode?: 'video' | 'images'; focus?: boolean; pos?: NavPos } | null;
+  // Where this capture sits in the list (No. 1 = oldest). From the list row / last step; learned on demand otherwise.
+  const [pos, setPos] = useState<NavPos | null>(() => navState?.pos ?? null);
   const [full, setFull] = useState(() => !!navState?.full);
   const fullRef = useRef(full);
   useEffect(() => {
@@ -328,7 +353,6 @@ function DocumentDetail({ id }: { id: string }) {
     if (navState?.focus && loaded) firstRef.current?.focus();
   }, [navState?.focus, loaded]);
 
-  const navRef = useRef<Awaited<ReturnType<typeof api.getNeighbors>> | undefined>(undefined);
   const modeRef = useRef(mode);
   useEffect(() => {
     modeRef.current = mode;
@@ -336,12 +360,57 @@ function DocumentDetail({ id }: { id: string }) {
 
   /** Open another capture of this list (focus = cursor in the first box). */
   const openCapture = useCallback(
-    (target: string, focus = false) =>
+    (target: string, focus = false, to: NavPos | null = null) =>
       navigate(`/documents/${encodeURIComponent(target)}${listSearch ? `?${listSearch}` : ''}`, {
-        state: { focus, full: fullRef.current, mode: modeRef.current },
+        state: { focus, full: fullRef.current, mode: modeRef.current, pos: to ?? undefined },
       }),
     [navigate, listSearch],
   );
+
+  /**
+   * Prev / next: asked only when clicked (no call on open). fresh = after a save (order may have changed).
+   * → true when it moved.
+   */
+  const [stepping, setStepping] = useState<'prev' | 'next' | null>(null);
+  const filterKey = JSON.stringify(filter);
+  const lookup = useCallback(
+    async (fresh = false) => {
+      const f = JSON.parse(filterKey);
+      const nb = await qc.fetchQuery({ queryKey: ['neighbors', id, f], queryFn: () => api.getNeighbors(id, f), staleTime: fresh ? 0 : 60_000 });
+      if (nb.index >= 0) setPos({ serial: nb.total - nb.index, total: nb.total });
+      return nb;
+    },
+    [qc, id, filterKey],
+  );
+  const step = useCallback(
+    async (dir: 'prev' | 'next', { focus = false, fresh = false } = {}) => {
+      setStepping(dir);
+      try {
+        const nb = await lookup(fresh);
+        const target = dir === 'next' ? nb.nextId : nb.prevId;
+        if (!target) {
+          toast(dir === 'next' ? 'This is the last capture in the list' : 'This is the first capture in the list');
+          return false;
+        }
+        const at = nb.index >= 0 ? nb.index + (dir === 'next' ? 1 : -1) : -1;
+        openCapture(target, focus, at >= 0 ? { serial: nb.total - at, total: nb.total } : null);
+        return true;
+      } catch (e) {
+        toast.error((e as Error).message || 'Could not open the next capture');
+        return false;
+      } finally {
+        setStepping(null);
+      }
+    },
+    [lookup, openCapture],
+  );
+  const stepRef = useRef(step);
+  useEffect(() => {
+    stepRef.current = step;
+  }, [step]);
+  // Known ends of the list → arrow off (unknown → on, server decides).
+  const canPrev = !pos || pos.serial < pos.total;
+  const canNext = !pos || pos.serial > 1;
 
   const mutation = useMutation({
     mutationFn: (m: DocMetadata) => api.updateDocument(id, m, user?.name || user?.email || 'unknown'),
@@ -353,8 +422,7 @@ function DocumentDetail({ id }: { id: string }) {
       setSent(true);
       setOpen({ meta: true, grn: true }); // compare what was typed
       toast.success(updated.approval?.source === 'typed' && !updated.approval.stale ? 'Saved & approved' : 'Values saved');
-      const next = navRef.current?.nextId;
-      if (afterSave.current === 'next' && next) openCapture(next, true);
+      if (afterSave.current === 'next') void stepRef.current('next', { focus: true, fresh: true });
       afterSave.current = null;
     },
     onError: (e: Error) => {
@@ -375,8 +443,7 @@ function DocumentDetail({ id }: { id: string }) {
       setVals(EMPTY);
       setBlanks(NO_BLANKS);
       setErrs({});
-      const next = navRef.current?.nextId;
-      if (next) openCapture(next, true);
+      void stepRef.current('next', { focus: true, fresh: true });
     },
     onError: (e: Error) => toast.error(e.message || 'Could not save'),
   });
@@ -386,35 +453,13 @@ function DocumentDetail({ id }: { id: string }) {
   };
   const busy = mutation.isPending || invalidMutation.isPending;
 
-  // No placeholder: previous capture's prev/next must never drive this one (caused skips 2 → 4).
-  const { data: nav } = useQuery({
-    queryKey: ['neighbors', id, filter],
-    queryFn: () => api.getNeighbors(id, filter),
-    enabled: NAV_ON,
-  });
-  useEffect(() => {
-    navRef.current = nav;
-  }, [nav]);
-
-  // Warm next/prev capture + their neighbors so stepping feels instant.
-  const filterKey = JSON.stringify(filter);
-  useEffect(() => {
-    if (!NAV_ON) return;
-    const f = JSON.parse(filterKey);
-    for (const nid of [nav?.nextId, nav?.prevId]) {
-      if (!nid) continue;
-      qc.prefetchQuery({ queryKey: ['document', nid], queryFn: () => api.getDocument(nid) });
-      qc.prefetchQuery({ queryKey: ['neighbors', nid, f], queryFn: () => api.getNeighbors(nid, f) });
-    }
-  }, [nav?.nextId, nav?.prevId, filterKey, qc]);
-
   const go = useCallback(
-    (target: string | null | undefined) => {
-      if (!target) return;
+    (dir: 'prev' | 'next') => {
+      if (stepping || (dir === 'prev' ? !canPrev : !canNext)) return;
       if (dirty && !window.confirm('Discard the values you typed?')) return;
-      openCapture(target);
+      void step(dir);
     },
-    [dirty, openCapture],
+    [dirty, step, stepping, canPrev, canNext],
   );
 
   /** All 4 boxes needed (value or "Blank") → light checks → save. GRN captures: backend approves the reading. */
@@ -422,11 +467,11 @@ function DocumentDetail({ id }: { id: string }) {
     (next: boolean) => {
       if (!doc || busy || !canEdit) return;
       if (doc.invalid) {
-        if (next && nav?.nextId) openCapture(nav.nextId, true);
+        if (next) void step('next', { focus: true });
         return;
       }
       if (!filled) {
-        if (next && nav?.nextId) return openCapture(nav.nextId, true);
+        if (next) return void step('next', { focus: true });
         toast.error('Fill all 4 boxes — type a value or press ⦸ for blank');
         firstRef.current?.focus();
         return;
@@ -461,7 +506,7 @@ function DocumentDetail({ id }: { id: string }) {
       afterSave.current = next ? 'next' : null;
       mutation.mutate(meta);
     },
-    [doc, mutation, busy, canEdit, filled, vals, blanks, nav?.nextId, openCapture],
+    [doc, mutation, busy, canEdit, filled, vals, blanks, step],
   );
 
   const back = useCallback(() => {
@@ -493,8 +538,8 @@ function DocumentDetail({ id }: { id: string }) {
       }
       if (e.altKey || mod) return;
       const k = e.key.toLowerCase();
-      if (e.key === 'ArrowLeft') go(nav?.prevId);
-      else if (e.key === 'ArrowRight') go(nav?.nextId);
+      if (e.key === 'ArrowLeft') go('prev');
+      else if (e.key === 'ArrowRight') go('next');
       else if (k === 'e' && canEdit && doc) {
         e.preventDefault();
         firstRef.current?.focus();
@@ -509,7 +554,7 @@ function DocumentDetail({ id }: { id: string }) {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [go, nav?.prevId, nav?.nextId, submit, back, canEdit, doc, media, canSwitch]);
+  }, [go, submit, back, canEdit, doc, media, canSwitch]);
 
   const setVal = (k: Key) => (e: { target: { value: string } }) => {
     setSent(false);
@@ -574,7 +619,7 @@ function DocumentDetail({ id }: { id: string }) {
     [vals, blanks],
   );
 
-  const navBox = !NAV_ON ? null : (
+  const navBox = (
     <Box
       role="navigation"
       aria-label="Capture navigation"
@@ -582,18 +627,31 @@ function DocumentDetail({ id }: { id: string }) {
     >
       <Tooltip title="Previous (←)">
         <span>
-          <IconButton size="small" aria-label="Previous capture" disabled={!nav?.prevId} onClick={() => go(nav?.prevId)}>
-            <ChevronLeftIcon />
+          <IconButton size="small" aria-label="Previous capture" disabled={!canPrev || !!stepping} onClick={() => go('prev')}>
+            {stepping === 'prev' ? <CircularProgress size={18} /> : <ChevronLeftIcon />}
           </IconButton>
         </span>
       </Tooltip>
       <JumpBox
-        serial={nav && nav.index >= 0 ? nav.total - nav.index : null}
-        total={nav?.total ?? 0}
+        serial={pos?.serial ?? null}
+        total={pos?.total ?? 0}
+        onNeedTotal={async () => {
+          try {
+            const nb = await lookup();
+            if (nb.index < 0 && nb.total) setPos({ serial: 0, total: nb.total });
+            return nb.total || null;
+          } catch (e) {
+            toast.error((e as Error).message || 'Could not count the list');
+            return null;
+          }
+        }}
         onJump={async (n) => {
           try {
             const { id: target } = await api.idAt(n, filter);
-            if (target !== id) go(target);
+            if (target !== id) {
+              if (dirty && !window.confirm('Discard the values you typed?')) return false;
+              openCapture(target, false, { serial: n, total: pos?.total ?? n });
+            }
             return true;
           } catch (e) {
             toast.error((e as Error).message || 'Could not open that number');
@@ -603,8 +661,8 @@ function DocumentDetail({ id }: { id: string }) {
       />
       <Tooltip title="Next (→)">
         <span>
-          <IconButton size="small" aria-label="Next capture" disabled={!nav?.nextId} onClick={() => go(nav?.nextId)}>
-            <ChevronRightIcon />
+          <IconButton size="small" aria-label="Next capture" disabled={!canNext || !!stepping} onClick={() => go('next')}>
+            {stepping === 'next' ? <CircularProgress size={18} /> : <ChevronRightIcon />}
           </IconButton>
         </span>
       </Tooltip>
@@ -635,8 +693,14 @@ function DocumentDetail({ id }: { id: string }) {
             Not counted in edit stats or accuracy.
           </Box>
         </Alert>
-        {nav?.nextId && (
-          <Button size="small" variant="contained" endIcon={<ArrowForwardIcon />} onClick={() => openCapture(nav.nextId!, true)}>
+        {canNext && (
+          <Button
+            size="small"
+            variant="contained"
+            disabled={!!stepping}
+            endIcon={stepping === 'next' ? <CircularProgress size={14} color="inherit" /> : <ArrowForwardIcon />}
+            onClick={() => void step('next', { focus: true })}
+          >
             Next
           </Button>
         )}
@@ -740,7 +804,7 @@ function DocumentDetail({ id }: { id: string }) {
               <Button
                 size="small"
                 type="submit"
-                variant={nav?.nextId ? 'outlined' : 'contained'}
+                variant={canNext ? 'outlined' : 'contained'}
                 disabled={busy || !filled}
                 startIcon={mutation.isPending && !afterSave.current ? <CircularProgress size={14} color="inherit" /> : <CheckIcon />}
               >
@@ -748,15 +812,15 @@ function DocumentDetail({ id }: { id: string }) {
               </Button>
             </span>
           </Tooltip>
-          {nav?.nextId && (
+          {canNext && (
             <Tooltip title={filled ? `Submit, then next capture (${MOD}+Enter)` : `Next capture (${MOD}+Enter)`}>
               <span>
                 <Button
                   size="small"
                   variant="contained"
                   onClick={() => submit(true)}
-                  disabled={busy}
-                  endIcon={mutation.isPending && afterSave.current ? <CircularProgress size={14} color="inherit" /> : <ArrowForwardIcon />}
+                  disabled={busy || !!stepping}
+                  endIcon={(mutation.isPending && afterSave.current) || stepping === 'next' ? <CircularProgress size={14} color="inherit" /> : <ArrowForwardIcon />}
                   sx={{ whiteSpace: 'nowrap' }}
                 >
                   {filled && !sent ? 'Submit & next' : 'Next'}

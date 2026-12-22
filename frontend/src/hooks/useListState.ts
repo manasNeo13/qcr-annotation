@@ -138,3 +138,13 @@ export function useListState({ scoped = true }: { scoped?: boolean } = {}) {
 }
 
 export type ListState = ReturnType<typeof useListState>;
+
+/**
+ * Detail page "No. X / total" for a row of the current list page (No. 1 = oldest, list is newest first).
+ * Passed in navigation state → no server call needed to show it.
+ */
+export function listPos(items: { id: string }[] | undefined, total: number | undefined, id: string, page: number, pageSize: number) {
+  const i = items?.findIndex((d) => d.id === id) ?? -1;
+  if (i < 0 || !total) return undefined;
+  return { serial: total - ((page - 1) * pageSize + i), total };
+}

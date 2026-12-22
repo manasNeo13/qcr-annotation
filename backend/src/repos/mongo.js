@@ -188,7 +188,7 @@ async function scope(userId, fresh = false) {
   const member = !superAdmin && user.split_team === true;
   if (member) {
     const [raw, scans, own] = await Promise.all([envRows(), scanEnvs(), owners()]);
-    const rows = [...raw.filter((r) => r.env_id).map((r) => ({ env: r.env_id, client: clientKey(r.client_name) })), ...scans].filter((r) => {
+    const rows = [...raw.filter((r) => r.env_id).map((r) => ({ env: r.env_id, client: clientKey(r.client_name), old: true })), ...scans].filter((r) => {
       const o = own.get(r.env);
       return !o || o.has(userId);
     });
@@ -203,7 +203,7 @@ async function scope(userId, fresh = false) {
       : [[], []];
   const allowed = new Set(mine);
   // Old captures: client from environment. New scans: client from their own metadata doc.
-  const rows = [...raw.filter((r) => r.env_id).map((r) => ({ env: r.env_id, client: clientKey(r.client_name) })), ...scans].filter(
+  const rows = [...raw.filter((r) => r.env_id).map((r) => ({ env: r.env_id, client: clientKey(r.client_name), old: true })), ...scans].filter(
     (r) => superAdmin || allowed.has(r.client),
   );
   const s = { at: Date.now(), rows, envIds: rows.map((r) => r.env), clientKeys: superAdmin ? null : allowed, superAdmin };
@@ -220,11 +220,62 @@ async function scopedEnvIds(userId, { client } = {}) {
   const ids = client ? s.rows.filter((r) => r.client === c).map((r) => r.env) : [...s.envIds];
   // Split team member: rows (requests) owned by others are dropped in rowStages / tsStages.
   if (s.member) ids.member = userId;
-  // Member, no client picked: sees every client → skip the (huge) capture-id list in queries;
-  // "unassigned or mine" (memberStage) does the filtering.
-  if (s.member && !client) ids.anyEnv = true;
+  // Queries never carry the full capture-id list (one id per capture → 200k+ ids, MBs per query):
+  //   NHQ / member, no client picked → no scope filter at all ("unassigned or mine" for members = memberStage).
+  //   Otherwise → match the row's own client (new scans) + env ids of OLD captures of those clients only.
+  if (!client && (s.superAdmin || s.member)) ids.anyEnv = true;
+  else {
+    const keys = client ? [c] : [...(s.clientKeys ?? [])];
+    const oldEnvs = s.rows.filter((r) => r.old && (!client || r.client === c)).map((r) => r.env);
+    ids.match = { keys, oldEnvs };
+  }
   return ids;
 }
+
+/** Row's client key (new scans: metadata.client, trimmed + lowercased like clientKey()). Needs clRaw from $group. */
+const clientExprOf = (field) => ({ $toLower: { $trim: { input: { $convert: { input: field, to: 'string', onError: '', onNull: '' } } } } });
+const rowClient = clientExprOf('$clRaw');
+
+/** Same scope on RAW metadata docs (no grouping) — calendar dots. */
+function rawScopeStage(envIds) {
+  if (!envIds || envIds.anyEnv) return [];
+  if (envIds.match) {
+    const { keys, oldEnvs } = envIds.match;
+    return [
+      {
+        $match: {
+          $or: [
+            { $expr: { $and: [{ $ne: [{ $ifNull: ['$started_at', null] }, null] }, { $in: [clientExprOf('$client'), keys] }] } },
+            ...(oldEnvs.length ? [{ env_id: { $in: oldEnvs } }] : []),
+          ],
+        },
+      },
+    ];
+  }
+  return [{ $match: { env_id: { $in: envIds } } }];
+}
+
+/** Scope filter on grouped rows (needs env, latestScan, clRaw). See scopedEnvIds. */
+function scopeStage(envIds) {
+  if (!envIds || envIds.anyEnv) return [];
+  if (envIds.match) {
+    const { keys, oldEnvs } = envIds.match;
+    return [
+      {
+        $match: {
+          $or: [
+            { $expr: { $and: [{ $ne: [{ $ifNull: ['$latestScan', null] }, null] }, { $in: [rowClient, keys] }] } },
+            ...(oldEnvs.length ? [{ env: { $in: oldEnvs } }] : []),
+          ],
+        },
+      },
+    ];
+  }
+  return [{ $match: { env: { $in: envIds } } }];
+}
+
+/** Member only, BEFORE grouping: drop docs owned by someone else → far fewer rows to group / join. */
+const memberPre = (envIds) => (envIds?.member ? [{ $match: { $or: [{ assigned_to: envIds.member }, { assigned_to: null }] } }] : []);
 
 /**
  * Member only: request rows owned by someone else out (unassigned old rows stay).
@@ -296,7 +347,7 @@ const firstNonNull = (arr) => ({ $arrayElemAt: [{ $filter: { input: arr, cond: {
 const toDate = (x) => ({ $convert: { input: x, to: 'date', onError: null, onNull: null } });
 
 /** metadata docs → one row per request_id (old captures without one: per env_id), with status. */
-const RAW_FIELDS = ['env_id', 'request_id', 'assigned_to', 'timestamp', 'started_at', 'is_recapture', 'img_url', 'best_images', 'mrp', 'mfg_date', 'expiry_date', 'batch_no', 'ean', 'edited_by', 'edited_at', 'annotation_version', 'annotation_history'];
+const RAW_FIELDS = ['env_id', 'request_id', 'client', 'assigned_to', 'timestamp', 'started_at', 'is_recapture', 'img_url', 'best_images', 'mrp', 'mfg_date', 'expiry_date', 'batch_no', 'ean', 'edited_by', 'edited_at', 'annotation_version', 'annotation_history'];
 
 // ── New scans: text values from session_results ("01-07-2026", "01/11/2024", "N/A") ──
 /** "", "N/A", "NA", "null", "none" → null. */
@@ -396,7 +447,8 @@ function recentMatch(days) {
 function tsStages(envIds, { from, to } = {}) {
   return [
     ...(from ? [rawTimeMatch(from, to)] : []),
-    { $project: { env_id: 1, request_id: 1, timestamp: 1, started_at: 1, is_recapture: 1, assigned_to: 1 } },
+    ...memberPre(envIds),
+    { $project: { env_id: 1, request_id: 1, timestamp: 1, started_at: 1, is_recapture: 1, assigned_to: 1, client: 1 } },
     {
       $group: {
         _id: ROW_KEY,
@@ -404,6 +456,7 @@ function tsStages(envIds, { from, to } = {}) {
         envAny: { $first: '$env_id' },
         firstId: { $min: '$_id' },
         assignee: { $max: '$assigned_to' },
+        clRaw: { $max: '$client' },
         latestScan: {
           $max: {
             $cond: [
@@ -416,7 +469,7 @@ function tsStages(envIds, { from, to } = {}) {
       },
     },
     { $addFields: { env: ROW_ENV } },
-    ...(envIds?.anyEnv ? [] : [{ $match: { env: { $in: envIds } } }]),
+    ...scopeStage(envIds),
     ...memberStage(envIds),
     { $project: { ts: { $ifNull: ['$ts', '$latestScan.t'] } } },
   ];
@@ -425,12 +478,13 @@ function tsStages(envIds, { from, to } = {}) {
 /**
  * metadata docs → one row per request_id (old captures: per env_id), with status. Several docs of one request
  * (retakes) → the picked scan: is_recapture first, then latest started_at; its _id = session_results.metadata_id.
- * envIds = allowed captures, matched on the row's env (filtered AFTER group — $in before group is ~15x slower on Cosmos).
+ * envIds = scope from scopedEnvIds (no filter / own client + old env ids / env id list), applied after group (scopeStage).
  */
 function rowStages(envIds, { from, to } = {}) {
   const today = startOfToday();
   return [
     ...(from ? [rawTimeMatch(from, to)] : []),
+    ...memberPre(envIds),
     { $project: { ...Object.fromEntries(RAW_FIELDS.map((f) => [f, 1])), pred: predictedOf } },
     { $sort: { env_id: 1, timestamp: -1 } },
     {
@@ -460,6 +514,7 @@ function rowStages(envIds, { from, to } = {}) {
         editedAt: { $first: '$edited_at' },
         firstId: { $min: '$_id' },
         assignee: { $max: '$assigned_to' },
+        clRaw: { $max: '$client' },
         version: { $first: '$annotation_version' },
         history: { $first: '$annotation_history' },
         mrps: { $push: '$mrp' },
@@ -483,7 +538,7 @@ function rowStages(envIds, { from, to } = {}) {
         recaptured: { $eq: ['$latestScan.recapture', 1] },
       },
     },
-    ...(envIds && !envIds.anyEnv ? [{ $match: { env: { $in: envIds } } }] : []),
+    ...scopeStage(envIds),
     ...memberStage(envIds),
     // Date filter on capture time (latest read), IST days.
     ...(from ? [{ $match: { ts: { $gte: istWindow(from, to).start, $lte: istWindow(from, to).end } } }] : []),
@@ -591,6 +646,47 @@ function rowStages(envIds, { from, to } = {}) {
     },
   ];
 }
+
+/** List filters that need values from session_results (status, search, drill, Filters button) → full rows needed. */
+const VALUE_FILTERS = ['q', 'ean', 'batch', 'grnEdited', 'sdkEdited', 'grnUpdated', 'autoApproved', 'invalid', 'approved'];
+const canGoLight = (f) => (f.status ?? 'all') === 'all' && !VALUE_FILTERS.some((k) => f[k]);
+
+/**
+ * Light page: row keys in list order (newest first) from metadata ONLY (time + ids, no session_results join),
+ * then full rows for just those keys. → { keys, total } ; limit Infinity = every key (prev/next order).
+ */
+async function lightKeys(f, user, { skip = 0, limit = Infinity } = {}) {
+  const envIds = await scopedEnvIds(user.id, f);
+  if (!envIds.length) return { keys: [], total: 0 };
+  const w = f.from ? istWindow(f.from, f.to) : null;
+  const head = [...tsStages(envIds, f), ...(w ? [{ $match: { ts: { $gte: w.start, $lte: w.end } } }] : []), { $sort: { ts: -1, _id: -1 } }];
+  if (limit === Infinity) {
+    const rows = await col('metadata').aggregate([...head, { $project: { _id: 1 } }], { allowDiskUse: true }).toArray();
+    return { keys: rows.map((r) => r._id), total: rows.length };
+  }
+  const [res] = await col('metadata')
+    .aggregate([...head, { $facet: { total: [{ $count: 'n' }], page: [{ $skip: skip }, { $limit: limit }, { $project: { _id: 1 } }] } }], {
+      allowDiskUse: true,
+    })
+    .toArray();
+  return { keys: res.page.map((r) => r._id), total: res.total[0]?.n ?? 0 };
+}
+
+/** Full rows for these row keys, in the same order. */
+async function rowsByKeys(keys) {
+  if (!keys.length) return [];
+  const rows = await col('metadata')
+    .aggregate([{ $match: { $or: [{ request_id: { $in: keys } }, { env_id: { $in: keys } }] } }, ...rowStages(), { $match: { _id: { $in: keys } } }], {
+      allowDiskUse: true,
+    })
+    .toArray();
+  const at = new Map(rows.map((r) => [String(r._id), r]));
+  return keys.map((k) => at.get(String(k))).filter(Boolean);
+}
+
+/** Calendar "has captures" answers, 2 min (past days barely change; today's dot shows within 2 min). */
+const DAYS_TTL_MS = 2 * 60_000;
+const daysCache = new Map(); // key → { at, value: Promise }
 
 function searchStage(q) {
   if (!q) return [];
@@ -1927,6 +2023,12 @@ export const mongoRepo = {
     async list(f, user) {
       const { page, pageSize, status } = f;
       const empty = emptyCounts();
+      // Plain list (All tab, no value filters): page of 15 first, details for those 15 only.
+      // Tab counts come from /documents/counts (cached) → counts null here.
+      if (canGoLight(f)) {
+        const { keys, total } = await lightKeys(f, user, { skip: (page - 1) * pageSize, limit: pageSize });
+        return { items: await toDtos(await rowsByKeys(keys)), total, counts: null };
+      }
       const head = await filteredRows(f, user);
       if (!head) return { items: [], total: 0, counts: empty };
       const [res] = await col('metadata')
@@ -1956,12 +2058,45 @@ export const mongoRepo = {
 
     /** Captures per IST day in [from, to] + latest day with data — calendar dots. */
     async dayCounts({ from, to, ...f }, user) {
+      const s0 = await scope(user.id);
+      const key = `${s0.superAdmin ? 'nhq' : user.id}|${f.client ?? ''}|${from}|${to}`;
+      const now = Date.now();
+      for (const [k, v] of daysCache) if (now - v.at >= DAYS_TTL_MS) daysCache.delete(k);
+      const hit = daysCache.get(key);
+      if (hit) return hit.value;
+      const value = mongoRepo.documents.dayCountsRaw({ from, to, ...f }, user);
+      daysCache.set(key, { at: now, value });
+      value.catch(() => daysCache.delete(key));
+      while (daysCache.size > 200) daysCache.delete(daysCache.keys().next().value);
+      return value;
+    },
+
+    /**
+     * Calendar: which IST days in [from, to] have captures (count = 1, dots only) + latest day with data.
+     * Non-members: raw docs bucketed by day (no grouping by request, no join). Members: grouped rows (owner rules).
+     */
+    async dayCountsRaw({ from, to, ...f }, user) {
       const envIds = await scopedEnvIds(user.id, f);
       if (!envIds.length) return { days: [], latest: null };
       const w = istWindow(from, to);
+      const t = { $gte: w.start, $lte: w.end };
+      const rawDays = envIds.member
+        ? null
+        : col('metadata')
+            .aggregate(
+              [
+                { $match: { $or: [{ timestamp: t }, { started_at: t }] } },
+                ...rawScopeStage(envIds),
+                { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: { $add: [{ $ifNull: ['$started_at', '$timestamp'] }, IST_OFFSET_MS] } } } } },
+                { $project: { count: { $literal: 1 } } },
+                { $sort: { _id: 1 } },
+              ],
+              { allowDiskUse: true },
+            )
+            .toArray();
       // Two small queries instead of one full scan: days in the visible window, and the newest capture.
       const [days, latestTs0] = await Promise.all([
-        col('metadata')
+        rawDays ?? col('metadata')
           .aggregate(
             [
               ...tsStages(envIds, { from, to }),
@@ -2190,9 +2325,26 @@ export const mongoRepo = {
       return (await toDtos([raw]))[0];
     },
 
+    /** Status tab counts for a list filter (full rows → heavy): cached 1 min, one answer shared by NHQ users. */
+    counts(f, user) {
+      const { page: _p, pageSize: _s, status: _st, ...rest } = f;
+      return memo('counts', user, rest, async () => {
+        const counts = emptyCounts();
+        const head = await filteredRows(rest, user);
+        if (!head) return counts;
+        const res = await col('metadata')
+          .aggregate([...head, { $group: { _id: '$status', n: { $sum: 1 } } }], { allowDiskUse: true })
+          .toArray();
+        for (const c of res) counts[c._id] = c.n;
+        counts.all = counts.ok + counts.near_expiry + counts.expired;
+        return counts;
+      });
+    },
+
     /** Ordered ids (same filter + sort as list) — for prev/next navigation. */
     async orderedIds(f, user) {
       const { status } = f;
+      if (canGoLight(f)) return (await lightKeys(f, user)).keys;
       const head = await filteredRows(f, user);
       if (!head) return [];
       const rows = await col('metadata')

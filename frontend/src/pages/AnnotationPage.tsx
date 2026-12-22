@@ -7,7 +7,7 @@ import EmptyActions from '../components/EmptyActions';
 import GroupTable from '../components/GroupTable';
 import ListToolbar from '../components/ListToolbar';
 import PageBreadcrumbs, { type Crumb } from '../components/PageBreadcrumbs';
-import { carryParams, useListState } from '../hooks/useListState';
+import { carryParams, listPos, useListState } from '../hooks/useListState';
 import { annotationPath, batchLabel, eanLabel } from '../utils/annotation';
 import { useLive, type LiveEvent } from '../live/LiveContext';
 import LivePill from '../live/LivePill';
@@ -58,10 +58,10 @@ function AnnotationLevel({ ean, batch }: { ean?: string; batch?: string }) {
   const openDoc = (id: string) => {
     const qs = carryParams(params, ['client'], { ean: ean!, batch: batch! });
     if (page > 1) qs.set('page', String(page));
-    navigate(`/documents/${encodeURIComponent(id)}?${qs}`);
+    navigate(`/documents/${encodeURIComponent(id)}?${qs}`, { state: { pos: listPos(docs.data?.items, docs.data?.total, id, page, PAGE_SIZE) } });
   };
 
-  const counts = level === 'docs' ? docs.data?.counts : groups.data?.counts;
+  const counts = (level === 'docs' ? docs.data?.counts : groups.data?.counts) ?? undefined;
 
   // Live: new captures → reload current page by itself. Glow new captures (docs) or their EAN/batch groups.
   const qc = useQueryClient();

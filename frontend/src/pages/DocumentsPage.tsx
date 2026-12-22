@@ -6,7 +6,7 @@ import DocumentTable from '../components/DocumentTable';
 import EmptyActions from '../components/EmptyActions';
 import ListToolbar from '../components/ListToolbar';
 import PageBreadcrumbs, { type Crumb } from '../components/PageBreadcrumbs';
-import { carryParams, useListState } from '../hooks/useListState';
+import { carryParams, listPos, useListState } from '../hooks/useListState';
 import { useLive, type LiveEvent } from '../live/LiveContext';
 import LivePill from '../live/LivePill';
 import { refreshLists } from '../live/refresh';
@@ -28,12 +28,21 @@ export default function DocumentsPage() {
     placeholderData: keepPreviousData,
     enabled: !needDefaultDate,
   });
+  // Fast list comes without tab counts → fetched separately (cached on the server), table shows first.
+  const countFilter = { ...filter, status: undefined };
+  const needCounts = !!data && data.counts === null;
+  const { data: counts } = useQuery({
+    queryKey: ['documents', 'counts', countFilter],
+    queryFn: () => api.getCounts(countFilter),
+    placeholderData: keepPreviousData,
+    enabled: !needDefaultDate && needCounts,
+  });
 
   // Carry list filter so detail page can do prev/next + return to same list.
   const open = (id: string) => {
     const qs = carryParams(params, ['changed', 'editor', 'day']);
     if (page > 1) qs.set('page', String(page));
-    navigate(`/documents/${encodeURIComponent(id)}?${qs}`);
+    navigate(`/documents/${encodeURIComponent(id)}?${qs}`, { state: { pos: listPos(data?.items, data?.total, id, page, PAGE_SIZE) } });
   };
 
   const crumbs: Crumb[] = [{ label: 'Annotation Table' }];
@@ -56,7 +65,7 @@ export default function DocumentsPage() {
       <Paper sx={{ overflow: 'hidden' }}>
         <ListToolbar
           state={state}
-          counts={data?.counts}
+          counts={data?.counts ?? (needCounts ? counts : undefined)}
           searchPlaceholder="Search EAN, batch no., capture ID…"
           showScope
           showGrnFilter

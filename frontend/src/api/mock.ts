@@ -196,6 +196,10 @@ export const mockApi = {
     };
   },
 
+  async getCounts(f: ListFilter): Promise<Record<StatusFilter, number>> {
+    return (await this.listDocuments({ ...f, page: 1, pageSize: 1 })).counts!;
+  },
+
   async listGroups(by: 'ean' | 'batch', { page, pageSize, status = 'all', ...f }: ListParams): Promise<GroupResponse> {
     await delay();
     const rows = filterDocs(f);
