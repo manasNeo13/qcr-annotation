@@ -18,7 +18,7 @@ import { computeAccuracy } from '../lib/accuracy.js';
 import { HttpError } from '../lib/httpError.js';
 import { clientsOf, isSuperAdmin, roleKey } from '../lib/permissions.js';
 import { IST_OFFSET_MS, istDay, istWindow } from '../lib/istDay.js';
-import { NEAR_EXPIRY_PCT, startOfToday, toISODate } from '../lib/status.js';
+import { NEAR_EXPIRY_PCT, getStatus, startOfToday, toISODate } from '../lib/status.js';
 import { NONE_KEY } from '../lib/validation.js';
 import { safeDecode } from '../lib/safeDecode.js';
 
@@ -1343,6 +1343,8 @@ const INDEXES = [
   ['stats_daily', { day: 1 }],
   ['accuracy_daily', { day: 1 }],
   ['metadata', { assigned_at: 1 }],
+  // neo_QA mobile app product data (qcrApp.products): store + capture day, optionally user.
+  ['session_results', { store_id: 1, created_at: -1 }],
 ];
 async function ensureIndexes() {
   for (const [name, keys] of INDEXES) {
@@ -1767,6 +1769,62 @@ async function accuracyFromDaily({ from, to, client, view }, user) {
 }
 
 // ── Repo ─────────────────────────────────────────────────────────────────
+// ── neo_QA mobile app product data (mongoRepo.qcrApp) ──
+const blankText = (v) => {
+  const s = v == null ? '' : String(v).trim();
+  return ['', 'N/A', 'NA', 'NULL', 'NONE'].includes(s.toUpperCase()) ? null : s;
+};
+/** "DD-MM-YYYY" / "DD/MM/YYYY" / "DD.MM.YYYY" → "YYYY-MM-DD"; anything else → null. */
+const dmyToIso = (v) => {
+  const m = /^(\d{2})[-/.](\d{2})[-/.](\d{4})$/.exec(blankText(v) ?? '');
+  if (!m) return null;
+  const iso = `${m[3]}-${m[2]}-${m[1]}`;
+  return toISODate(new Date(`${iso}T00:00:00Z`)) === iso ? iso : null; // drops 31-02-2026 etc.
+};
+function qcrAppRow(sr) {
+  const v = { ...(sr.predicted ?? {}), ...(sr.edited_values ?? {}), ...(sr.dashboard_edited_values ?? {}) };
+  const mrpText = blankText(v.mrp);
+  const mrp = mrpText != null && Number.isFinite(Number(mrpText)) ? Number(mrpText) : null;
+  const qtyNum = Math.trunc(Number(blankText(v.qty) ?? 0));
+  const mfgDate = dmyToIso(v.mfd);
+  const expiryDate = dmyToIso(v.exp);
+  return {
+    id: String(sr._id),
+    ean: blankText(sr.ean) ?? '',
+    mrp,
+    price: mrp, // same as MRP (no separate selling price in QCR data)
+    batch: blankText(v.batch),
+    mfgDate,
+    expiryDate,
+    qty: Number.isFinite(qtyNum) && qtyNum > 0 ? qtyNum : 0,
+    status: getStatus(mfgDate, expiryDate), // ok | near_expiry | expired
+    capturedAt: sr.created_at instanceof Date ? sr.created_at.toISOString() : null,
+    userId: sr.user_id ? String(sr.user_id) : null,
+  };
+}
+
+/** Rows for one store (+ user) and IST day range from `database` (a Db handle; exported so it can be checked against another DB). */
+export async function qcrAppProducts(database, { storeId, userId, from, to, page, pageSize }) {
+  const { start, end } = istWindow(from, to);
+  const docs = await database
+    .collection('session_results')
+    .find(
+      {
+        store_id: new ObjectId(storeId),
+        ...(userId ? { user_id: new ObjectId(userId) } : {}),
+        created_at: { $gte: start, $lte: end },
+        is_recapture: { $ne: true },
+      },
+      { projection: { ean: 1, predicted: 1, edited_values: 1, dashboard_edited_values: 1, created_at: 1, user_id: 1 } },
+    )
+    .sort({ created_at: -1, _id: -1 })
+    .toArray();
+  const rows = docs.map(qcrAppRow);
+  const captureCount = rows.reduce((n, r) => n + (r.ean ? Math.max(r.qty, 1) : 0), 0);
+  const items = rows.slice((page - 1) * pageSize, page * pageSize);
+  return { items, total: rows.length, captureCount };
+}
+
 export const mongoRepo = {
   name: 'mongo',
   async init() {
@@ -2455,6 +2513,16 @@ export const mongoRepo = {
       if (!updated) throw new HttpError(409, 'Capture changed meanwhile — reload and retry');
       return getRow(id);
     },
+  },
+
+  /**
+   * Product data for the neo_QA mobile app (routes/qcrApp.js). Read-only, no images.
+   * session_results.store_id / user_id = the other app's store / user _id (the user who took the photo).
+   * One row per scan, recaptures left out. Values shown = predicted + SDK edits + dashboard edits (dashboard wins).
+   * Capture count = sum of qty over rows with an EAN; qty 0 / missing / not a number counts as 1.
+   */
+  qcrApp: {
+    products: (args) => qcrAppProducts(db, args),
   },
 
   sessionResults: {
