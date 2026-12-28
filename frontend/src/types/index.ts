@@ -213,8 +213,6 @@ export interface User {
 export interface LoginResponse {
   token: string;
   user: User;
-  /** Signed in with a temporary password → must set own before anything else. */
-  mustChangePassword?: boolean;
 }
 
 export interface Neighbors {
@@ -305,7 +303,6 @@ export interface Me extends User {
   splitTeam?: boolean;
   /** NHQ / admin roles + split team: may upload GRN Excel. */
   grnUpload?: boolean;
-  mustChangePassword?: boolean;
 }
 
 export interface AdminUser {
@@ -320,8 +317,6 @@ export interface AdminUser {
   stores: string[];
   clients: string[];
   hasPassword: boolean;
-  /** Temporary password not yet replaced by the user. */
-  mustChangePassword: boolean;
   /** ISO time a sign-in lockout (too many wrong passwords) ends; null = not locked. Optional for older backends. */
   lockedUntil?: string | null;
   createdAt: string | null;

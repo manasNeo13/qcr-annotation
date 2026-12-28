@@ -422,7 +422,7 @@ export default function ImageViewer({
           }}
         >
           <BrokenImageIcon sx={{ fontSize: 48, color: colors.subtle }} />
-          <Typography>No image for this scan.</Typography>
+          <Typography>No video or photos for this scan.</Typography>
         </Box>
       </Paper>
     );

@@ -235,8 +235,6 @@ export default function UsersTab() {
                               {u.lockedUntil && <Chip size="small" label="Locked" color="error" variant="outlined" />}
                               {!u.hasPassword ? (
                                 <Chip size="small" label="No password" variant="outlined" sx={{ color: colors.muted }} />
-                              ) : u.mustChangePassword ? (
-                                <Chip size="small" label="Temp password" variant="outlined" color="warning" />
                               ) : null}
                             </Box>
                           </TableCell>

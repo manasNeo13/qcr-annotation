@@ -20,9 +20,6 @@ try {
   /* storage blocked */
 }
 export const UNAUTHORIZED_EVENT = 'qcr:unauthorized';
-/** Backend says: temporary password still in use → open "set new password" screen. */
-export const PASSWORD_CHANGE_EVENT = 'qcr:password-change';
-const PASSWORD_CHANGE_CODE = 'PASSWORD_CHANGE_REQUIRED';
 
 /** Sign-in limits sent with a wrong password (401) or a locked account (429). */
 export interface LoginLimit {
@@ -133,7 +130,6 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
       const body = await res.json();
       message = body.message || body.error || message;
       extra = { code: typeof body.code === 'string' ? body.code : undefined, login: body.login };
-      if (res.status === 403 && body.code === PASSWORD_CHANGE_CODE) window.dispatchEvent(new Event(PASSWORD_CHANGE_EVENT));
     } catch {
       /* non-JSON error */
     }

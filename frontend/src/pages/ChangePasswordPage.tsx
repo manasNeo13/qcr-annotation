@@ -60,11 +60,10 @@ function PwField({
 }
 
 /**
- * Set own password. Forced after signing in with a temporary password (admin-set);
- * also reachable from the account menu.
+ * Set own password. Opened from the account menu.
  */
 export default function ChangePasswordPage() {
-  const { mustChangePassword, passwordChanged, logout, user } = useAuth();
+  const { passwordChanged, user } = useAuth();
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [serverError, setServerError] = useState<string | null>(null);
@@ -93,12 +92,6 @@ export default function ChangePasswordPage() {
     }
   };
 
-  const signOut = () => {
-    navigate('/login', { replace: true });
-    logout();
-    qc.clear();
-  };
-
   return (
     <div className="nq">
       <main className="nq-auth-form">
@@ -109,11 +102,9 @@ export default function ChangePasswordPage() {
           <span className="nq-eyebrow">
             <span className="nq-signal" /> {user?.email}
           </span>
-          <h2>{mustChangePassword ? 'Set your password' : 'Change password'}</h2>
+          <h2>Change password</h2>
           <p className="nq-sub">
-            {mustChangePassword
-              ? 'You signed in with a temporary password. Choose your own to continue.'
-              : 'Pick a new password for your account.'}
+            Pick a new password for your account.
           </p>
 
           {serverError && (
@@ -125,7 +116,7 @@ export default function ChangePasswordPage() {
           <form onSubmit={handleSubmit(onSubmit)} noValidate>
             <PwField
               id="current"
-              label={mustChangePassword ? 'Temporary password' : 'Current password'}
+              label="Current password"
               autoComplete="current-password"
               error={errors.currentPassword?.message}
               reg={register('currentPassword')}
@@ -151,15 +142,9 @@ export default function ChangePasswordPage() {
           </form>
 
           <div style={{ marginTop: 16, textAlign: 'center' }}>
-            {mustChangePassword ? (
-              <button type="button" className="nq-link" onClick={signOut}>
-                Sign out
-              </button>
-            ) : (
-              <button type="button" className="nq-link" onClick={() => navigate(-1)}>
-                Cancel
-              </button>
-            )}
+            <button type="button" className="nq-link" onClick={() => navigate(-1)}>
+              Cancel
+            </button>
           </div>
         </div>
       </main>

@@ -64,7 +64,7 @@ const real = {
       body: JSON.stringify({ email, password }),
     }),
 
-  /** Change own password (also the forced change after a temporary one). Returns a fresh session token. */
+  /** Change own password. Returns a fresh session token. */
   changePassword: (currentPassword: string, newPassword: string) =>
     request<{ token: string }>('/auth/password', {
       method: 'POST',

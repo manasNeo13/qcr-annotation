@@ -26,7 +26,7 @@ const ACTION: Record<AuditEntry['action'], string> = {
   'user.create': 'Added user',
   'user.update': 'Edited user',
   'user.delete': 'Deleted user',
-  'user.password': 'Set temporary password',
+  'user.password': 'Set password',
   'user.unlock': 'Unlocked sign-in',
   'role.create': 'Created role',
   'role.update': 'Changed permissions',

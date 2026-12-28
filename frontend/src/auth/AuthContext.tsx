@@ -1,19 +1,17 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { api } from '../api';
-import { PASSWORD_CHANGE_EVENT, UNAUTHORIZED_EVENT, authStore } from '../api/client';
+import { UNAUTHORIZED_EVENT, authStore } from '../api/client';
 import type { User } from '../types';
 
 interface AuthState {
   user: User | null;
   token: string | null;
-  /** Signed in with a temporary password → only the "set new password" screen is open. */
-  mustChangePassword?: boolean;
 }
 
 interface AuthContextValue extends AuthState {
   isAuthenticated: boolean;
-  login: (email: string, password: string) => Promise<{ mustChangePassword: boolean }>;
-  /** After a successful password change: store the fresh token, unlock the app. */
+  login: (email: string, password: string) => Promise<void>;
+  /** After a successful password change: store the fresh token. */
   passwordChanged: (token: string) => void;
   logout: () => void;
 }
@@ -45,30 +43,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const login = useCallback(
     async (email: string, password: string) => {
-      const { token, user, mustChangePassword = false } = await api.login(email, password);
-      save({ token, user, mustChangePassword });
-      return { mustChangePassword };
+      const { token, user } = await api.login(email, password);
+      save({ token, user });
     },
     [save],
   );
 
   const passwordChanged = useCallback(
-    (token: string) => save({ ...readStored(), token, mustChangePassword: false }),
+    (token: string) => save({ ...readStored(), token }),
     [save],
   );
 
   useEffect(() => {
-    const needPw = () => {
-      const cur = readStored();
-      if (cur.token && !cur.mustChangePassword) save({ ...cur, mustChangePassword: true });
-    };
     window.addEventListener(UNAUTHORIZED_EVENT, logout);
-    window.addEventListener(PASSWORD_CHANGE_EVENT, needPw);
     return () => {
       window.removeEventListener(UNAUTHORIZED_EVENT, logout);
-      window.removeEventListener(PASSWORD_CHANGE_EVENT, needPw);
     };
-  }, [logout, save]);
+  }, [logout]);
 
   const value = useMemo(
     () => ({ ...state, isAuthenticated: !!state.token, login, passwordChanged, logout }),

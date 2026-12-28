@@ -9,7 +9,7 @@ const pick = (set: string) => {
   return set[b[0] % set.length];
 };
 
-/** Random temporary password, 10 chars, always ≥1 letter + ≥1 number (meets the password rule). */
+/** Random password, 10 chars, always ≥1 letter + ≥1 number (meets the password rule). */
 export function generatePassword(length = 10) {
   const chars = [pick(LETTERS), pick(DIGITS), ...Array.from({ length: length - 2 }, () => pick(ALL))];
   for (let i = chars.length - 1; i > 0; i--) {

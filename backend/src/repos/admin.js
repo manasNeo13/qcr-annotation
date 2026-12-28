@@ -1,6 +1,6 @@
 /**
  * User management (Mongo only, NHQ only). `users` is SHARED with the main QCR app → edits apply there too (user decision).
- * Access in this app = assigned clients (users.clients). Temporary password → must_change_password until user sets own.
+ * Access in this app = assigned clients (users.clients). NHQ sets passwords; users sign in with them directly.
  * Role permissions live in `annotation_roles` (this app only); every change logged to `annotation_audit`.
  *
  * Roles are grouped case-insensitively (roleKey): "store_manager" + "Store_manager" = one role.
@@ -20,6 +20,7 @@ import {
   roleKey,
 } from '../lib/permissions.js';
 import { clearAccessCache, getDb } from './mongo.js';
+import { PD, SCANS } from './source.js';
 
 const col = (n) => getDb().collection(n);
 const users = () => col('users');
@@ -141,7 +142,7 @@ export async function clientOptions() {
   if (clientsCache && Date.now() - clientsCache.at < 5 * 60_000) return clientsCache.list;
   const [env, scans] = await Promise.all([
     col('environment').distinct('client_name'),
-    col('metadata').distinct('client', { started_at: { $exists: true } }),
+    PD ? col(SCANS).distinct('client_name') : col('metadata').distinct('client', { started_at: { $exists: true } }),
   ]);
   // Same client in both (any case) → one entry, environment spelling first.
   const byKey = new Map();
@@ -185,7 +186,6 @@ const toUser = (u) => ({
   stores: storesOf(u),
   clients: clientsOf(u),
   hasPassword: !!u.password,
-  mustChangePassword: u.must_change_password === true,
   // Lockout (optional fields; missing = not locked). Expired locks read as unlocked.
   lockedUntil: u.locked_until instanceof Date && u.locked_until > new Date() ? u.locked_until.toISOString() : null,
   createdAt: (u.createdAt instanceof Date ? u.createdAt : u.timestamp instanceof Date ? u.timestamp : null)?.toISOString() ?? null,
@@ -264,9 +264,7 @@ export async function createUser(data, by) {
     format_id: data.stores,
     warehouse_id: data.stores[0] ?? '',
     clients,
-    // Temporary password from admin → user must set own on first sign-in.
     password: await hashPassword(data.password),
-    must_change_password: true,
     timestamp: now,
     createdAt: now,
     updatedAt: now,
@@ -274,7 +272,7 @@ export async function createUser(data, by) {
   };
   await users().insertOne(doc);
   const out = toUser(doc);
-  await log(by, 'user.create', { type: 'user', id: out.key, name: out.name }, { ...diff({}, snap(out)), password: { from: null, to: 'temporary' } });
+  await log(by, 'user.create', { type: 'user', id: out.key, name: out.name }, { ...diff({}, snap(out)), password: { from: null, to: 'set' } });
   return out;
 }
 
@@ -337,8 +335,8 @@ export async function deleteUser(key, by) {
   return { deleted: u.key };
 }
 
-/** Admin sets a temporary password → user must replace it at next sign-in. Hash never logged. */
-export async function setTemporaryPassword(key, password, by) {
+/** NHQ sets a user's password; it works right away and stays until changed. Hash never logged. */
+export async function setPassword(key, password, by) {
   const cur = await users().findOne(byKey(key));
   if (!cur) throw new HttpError(404, 'User not found');
   const u = toUser(cur);
@@ -346,13 +344,13 @@ export async function setTemporaryPassword(key, password, by) {
   await users().updateOne(
     { _id: cur._id },
     {
-      $set: { password: await hashPassword(password), must_change_password: true, updatedAt: new Date() },
+      $set: { password: await hashPassword(password), must_change_password: false, updatedAt: new Date() },
       // New password from admin → also lift any lockout.
       $unset: { failed_login_count: '', last_failed_login_at: '', locked_until: '' },
     },
   );
-  await log(by, 'user.password', { type: 'user', id: u.key, name: u.name }, { password: { from: u.hasPassword ? 'set' : null, to: 'temporary' } });
-  return { ...u, hasPassword: true, mustChangePassword: true, lockedUntil: null };
+  await log(by, 'user.password', { type: 'user', id: u.key, name: u.name }, { password: { from: u.hasPassword ? 'set' : null, to: 'changed' } });
+  return { ...u, hasPassword: true, lockedUntil: null };
 }
 
 /** Admin lifts a sign-in lockout (too many wrong passwords) before it expires on its own. */

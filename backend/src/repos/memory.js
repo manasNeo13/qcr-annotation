@@ -73,7 +73,7 @@ export const memoryRepo = {
     async findForLogin(email) {
       const u = users.find((x) => x.email.toLowerCase() === email.toLowerCase());
       return u
-        ? { ...u, role: 'NHQ', active: true, mustChangePassword: false, failedLoginCount: u.failedLoginCount ?? 0, lockedUntil: u.lockedUntil ?? null }
+        ? { ...u, role: 'NHQ', active: true, failedLoginCount: u.failedLoginCount ?? 0, lockedUntil: u.lockedUntil ?? null }
         : null;
     },
     async recordFailedLogin(userId) {

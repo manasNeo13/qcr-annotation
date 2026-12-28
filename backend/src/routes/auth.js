@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { HttpError } from '../lib/httpError.js';
 import { hashPassword, verifyPassword } from '../lib/password.js';
 import { changePasswordSchema, loginSchema, parse } from '../lib/validation.js';
-import { requireAuthAllowPending, signToken } from '../middleware/auth.js';
+import { requireAuth, signToken } from '../middleware/auth.js';
 import { accessOf } from '../middleware/permissions.js';
 import { env } from '../config/env.js';
 import { repo } from '../repos/index.js';
@@ -127,18 +127,15 @@ router.post('/login', async (req, res) => {
     throw new HttpError(403, 'Account disabled — contact admin');
   }
   const publicUser = { id: user.id, name: user.name, email: user.email };
-  const mustChangePassword = !!user.mustChangePassword;
   logAuth(req, 'login.success', user, email);
-  res.json({ token: signToken({ ...publicUser, role: user.role, mustChangePassword }), user: publicUser, mustChangePassword });
+  res.json({ token: signToken({ ...publicUser, role: user.role }), user: publicUser });
 });
 
 /** Current user + role + permissions + clients (fresh from DB → admin edits apply without re-login). */
-router.get('/me', requireAuthAllowPending, async (req, res) =>
-  res.json({ ...req.user, ...(await accessOf(req.user)), mustChangePassword: req.user.mustChangePassword }),
-);
+router.get('/me', requireAuth, async (req, res) => res.json({ ...req.user, ...(await accessOf(req.user)) }));
 
-/** Change own password (also the forced change after a temporary password). Returns a fresh token. */
-router.post('/password', requireAuthAllowPending, async (req, res) => {
+/** Change own password (optional, from the account menu). Returns a fresh token. */
+router.post('/password', requireAuth, async (req, res) => {
   const { currentPassword, newPassword } = parse(changePasswordSchema, req.body ?? {});
   const me = { id: req.user.id, name: req.user.name || req.user.email };
   const hash = await repo.users.passwordHashOf(req.user.id);
@@ -147,8 +144,8 @@ router.post('/password', requireAuthAllowPending, async (req, res) => {
     throw new HttpError(400, 'Current password is wrong', { currentPassword: 'Current password is wrong' });
   }
   await repo.users.setOwnPassword(req.user.id, await hashPassword(newPassword));
-  logAuth(req, 'password.change', me, req.user.email, req.user.mustChangePassword ? { reason: 'Replaced temporary password' } : {});
-  const user = { id: req.user.id, name: req.user.name, email: req.user.email, role: req.user.role, mustChangePassword: false };
+  logAuth(req, 'password.change', me, req.user.email);
+  const user = { id: req.user.id, name: req.user.name, email: req.user.email, role: req.user.role };
   res.json({ token: signToken(user) });
 });
 

@@ -47,7 +47,7 @@ const createUserBody = userBody.extend({
     .min(2, 'User ID is required')
     .max(40)
     .regex(/^[A-Za-z0-9_.-]+$/, 'Letters, numbers, _ . - only'),
-  password: newPassword, // temporary; user must change it at first sign-in
+  password: newPassword, // set by NHQ, used as is
 });
 
 const perms = z.array(z.enum(PERMISSIONS)).max(PERMISSIONS.length);
@@ -71,7 +71,7 @@ router.patch('/users/:key', async (req, res) => {
 router.delete('/users/:key', async (req, res) => res.json(await admin.deleteUser(req.params.key, by(req))));
 router.post('/users/:key/password', async (req, res) => {
   const { password } = parse(z.object({ password: newPassword }).strict(), req.body ?? {});
-  res.json(await admin.setTemporaryPassword(req.params.key, password, by(req)));
+  res.json(await admin.setPassword(req.params.key, password, by(req)));
 });
 router.post('/users/:key/unlock', async (req, res) => res.json(await admin.unlockUser(req.params.key, by(req))));
 

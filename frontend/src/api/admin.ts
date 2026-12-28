@@ -3,7 +3,7 @@
  *   GET    /admin/users   ?q&role&status&page      → Paged<AdminUser>
  *   POST   /admin/users   AdminUserInput + id      → AdminUser
  *   PATCH  /admin/users/:key  AdminUserInput        → AdminUser
- *   POST   /admin/users/:key/password { password } → AdminUser (temporary password; also unlocks)
+ *   POST   /admin/users/:key/password { password } → AdminUser (set password; also unlocks)
  *   POST   /admin/users/:key/unlock                → AdminUser (clears sign-in lockout)
  *   GET    /admin/stores                            → StoreOption[]
  *   GET    /admin/clients                           → string[]
@@ -50,7 +50,7 @@ export const adminApi = {
   updateUser: (key: string, data: AdminUserInput) =>
     request<AdminUser>(`/admin/users/${encodeURIComponent(key)}`, json('PATCH', data)),
   deleteUser: (key: string) => request<{ deleted: string }>(`/admin/users/${encodeURIComponent(key)}`, { method: 'DELETE' }),
-  setTemporaryPassword: (key: string, password: string) =>
+  setPassword: (key: string, password: string) =>
     request<AdminUser>(`/admin/users/${encodeURIComponent(key)}/password`, json('POST', { password })),
   /** Lift a sign-in lockout (too many wrong passwords) before it expires. */
   unlockUser: (key: string) => request<AdminUser>(`/admin/users/${encodeURIComponent(key)}/unlock`, { method: 'POST' }),

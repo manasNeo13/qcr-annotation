@@ -126,8 +126,8 @@ function PasswordInput(props: {
   );
 }
 
-/** Edit mode: NHQ gives the user a temporary password (they must change it at next sign-in). */
-function TempPasswordSection({ user }: { user: AdminUser }) {
+/** Edit mode: NHQ sets the user's password (works right away, no forced change). */
+function PasswordSection({ user }: { user: AdminUser }) {
   const qc = useQueryClient();
   const [pw, setPw] = useState('');
   const [tried, setTried] = useState(false);
@@ -135,14 +135,12 @@ function TempPasswordSection({ user }: { user: AdminUser }) {
   const error = tried ? pwError(pw) : undefined;
   const status = !current.hasPassword
     ? 'No password yet — this user cannot sign in.'
-    : current.mustChangePassword
-      ? 'Temporary password set — they will be asked to change it after signing in.'
-      : 'Using their own password.';
+    : 'Password set. Setting a new one replaces it.';
   const set = useMutation({
-    mutationFn: () => adminApi.setTemporaryPassword(user.key, pw),
+    mutationFn: () => adminApi.setPassword(user.key, pw),
     onSuccess: (u) => {
       qc.invalidateQueries({ queryKey: ['admin'] });
-      toast.success('Temporary password set — share it with the user');
+      toast.success('Password set — share it with the user');
       setCurrent(u);
       setPw('');
       setTried(false);
@@ -173,7 +171,7 @@ function TempPasswordSection({ user }: { user: AdminUser }) {
             </Button>
           }
         >
-          Locked after too many wrong passwords — unlocks on its own at {formatDateTime(current.lockedUntil)}. Setting a temporary
+          Locked after too many wrong passwords — unlocks on its own at {formatDateTime(current.lockedUntil)}. Setting a new
           password also unlocks.
         </Alert>
       )}
@@ -182,11 +180,11 @@ function TempPasswordSection({ user }: { user: AdminUser }) {
       ) : (
         <Box sx={{ display: 'flex', gap: 1, alignItems: 'flex-start' }}>
           <PasswordInput
-            label="New temporary password"
+            label="New password"
             value={pw}
             onChange={setPw}
             error={error}
-            helperText="Generate, copy, then Set. User changes it after signing in"
+            helperText="Type or generate one, copy it, then Set"
           />
           <Button
             variant="outlined"
@@ -258,7 +256,7 @@ function DeleteUserDialog({ user, onClose, onDeleted }: { user: AdminUser; onClo
 
 /**
  * Add / edit user side panel (NHQ only). Writes to shared `users`.
- * Clients = what the user may see here. New users get a temporary password.
+ * Clients = what the user may see here. NHQ sets the password for new users.
  * Self: role + active locked (no lock-out).
  */
 export default function UserDrawer({
@@ -326,7 +324,7 @@ export default function UserDrawer({
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['admin'] });
       qc.invalidateQueries({ queryKey: ['me'] });
-      toast.success(creating ? 'User added — share the temporary password with them' : 'User updated');
+      toast.success(creating ? 'User added — share the password with them' : 'User updated');
       onClose();
     },
     onError: (e: Error) => toast.error(e.message || 'Save failed'),
@@ -477,12 +475,12 @@ export default function UserDrawer({
         )}
         {creating && (
           <PasswordInput
-            label="Temporary password"
+            label="Password"
             required
             value={form.password}
             onChange={(v) => set('password', v)}
             error={err('password')}
-            helperText="Generate, copy and share — they change it after signing in"
+            helperText="Type or generate one, then share it with them"
           />
         )}
         <Autocomplete
@@ -518,7 +516,7 @@ export default function UserDrawer({
         {!creating && (
           <>
             <Divider />
-            <TempPasswordSection user={user} />
+            <PasswordSection user={user} />
           </>
         )}
       </Box>

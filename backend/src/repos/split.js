@@ -17,6 +17,8 @@
  *   Finished work (approved / dashboard-edited) never moves.
  * - Writes are conditional (assigned_to missing) → never overwrites, safe with several backend copies.
  * - Members see: unassigned (old) captures of every client + captures assigned to them (repos/mongo.js scope()).
+ * - Backup data (PD in source.js): unit = env_id, fields inside dashboard_edited, NO automatic assigning
+ *   (all of it is older than the team's work → it'd go out in one go). NHQ divides it with "Balance past days".
  */
 import os from 'node:os';
 import { ObjectId } from 'mongodb';
@@ -25,6 +27,7 @@ import { istDay, istWindow } from '../lib/istDay.js';
 import { balanceDay } from '../lib/splitBalance.js';
 import { isSuperAdmin, roleKey } from '../lib/permissions.js';
 import { clearAccessCache, getDb, refreshAccess, splitFacts } from './mongo.js';
+import { PD, SCANS, dash, dashed, flat } from './source.js';
 
 const TICK_MS = 30_000; // same pace as live updates (live also runs it right before announcing)
 const OVERLAP_MS = 120_000;
@@ -37,13 +40,14 @@ const TEAM_TTL_MS = 60_000;
 const col = (n) => getDb().collection(n);
 
 /** Unit key of a metadata doc: request_id when set, else env_id (same as list rows). */
-const keyOf = (d) => (d.request_id != null && d.request_id !== '' ? String(d.request_id) : d.env_id);
+const keyOf = (d) => (!PD && d.request_id != null && d.request_id !== '' ? String(d.request_id) : d.env_id);
 /** Same key inside an aggregation. */
-const KEY_EXPR = { $cond: [{ $in: [{ $ifNull: ['$request_id', ''] }, ['']] }, '$env_id', { $toString: '$request_id' }] };
+const KEY_EXPR = PD ? '$env_id' : { $cond: [{ $in: [{ $ifNull: ['$request_id', ''] }, ['']] }, '$env_id', { $toString: '$request_id' }] };
 /** Docs of these unit keys (request ids or, for old docs, env ids). */
-const byKeys = (keys) => ({ $or: [{ request_id: { $in: keys } }, { env_id: { $in: keys }, request_id: { $in: [null, ''] } }] });
+const byKeys = (keys) =>
+  PD ? { env_id: { $in: keys } } : { $or: [{ request_id: { $in: keys } }, { env_id: { $in: keys }, request_id: { $in: [null, ''] } }] };
 /** Docs of one unit. */
-const byKey = (k, d) => (d?.request_id != null && d.request_id !== '' ? { request_id: d.request_id } : { env_id: k, request_id: { $in: [null, ''] } });
+const byKey = (k, d) => (PD ? { env_id: k } : d?.request_id != null && d.request_id !== '' ? { request_id: d.request_id } : { env_id: k, request_id: { $in: [null, ''] } });
 
 let team = null; // { members: [{ id, active, joinedAt }], startId: ObjectId | null }
 let counts = new Map(); // day → Map<userId, { sdk, normal, total }>
@@ -78,10 +82,10 @@ export async function isMember(userId) {
 
 /** Requests per member for one IST day → { sdk, normal, total }. */
 async function countDay(day) {
-  const rows = await col('metadata')
+  const rows = await col(SCANS)
     .aggregate([
-      { $match: { assigned_day: day, assigned_to: { $exists: true } } },
-      { $group: { _id: { a: '$assigned_to', e: KEY_EXPR }, sdk: { $max: { $cond: [{ $eq: ['$assigned_sdk', true] }, 1, 0] } } } },
+      { $match: dashed({ assigned_day: day, assigned_to: { $exists: true } }) },
+      { $group: { _id: { a: `$${dash('assigned_to')}`, e: KEY_EXPR }, sdk: { $max: { $cond: [{ $eq: [`$${dash('assigned_sdk')}`, true] }, 1, 0] } } } },
       { $group: { _id: '$_id.a', n: { $sum: 1 }, sdk: { $sum: '$sdk' } } },
     ])
     .toArray();
@@ -118,7 +122,7 @@ async function assignPass(fromMs) {
   if (!startId || !active.length) return 0;
   const from = fromMs ? ObjectId.createFromTime(Math.floor(fromMs / 1000)) : startId;
   const lower = from.getTimestamp() > startId.getTimestamp() ? from : startId;
-  const docs = await col('metadata')
+  const docs = await col(SCANS)
     .find(
       { _id: { $gte: lower }, assigned_to: { $exists: false }, env_id: { $type: 'string' } },
       { projection: { env_id: 1, request_id: 1, started_at: 1, timestamp: 1 } },
@@ -141,10 +145,10 @@ async function assignPass(fromMs) {
   if (!envs.size) return 0;
   const ids = [...envs.keys()];
   const [owned, old] = await Promise.all([
-    col('metadata')
+    col(SCANS)
       .find({ ...byKeys(ids), assigned_to: { $exists: true } }, { projection: { _id: 0, env_id: 1, request_id: 1, assigned_to: 1, assigned_day: 1, assigned_sdk: 1 } })
       .toArray(),
-    col('metadata').find({ ...byKeys(ids), _id: { $lt: startId } }, { projection: { _id: 0, env_id: 1, request_id: 1 } }).toArray(),
+    col(SCANS).find({ ...byKeys(ids), _id: { $lt: startId } }, { projection: { _id: 0, env_id: 1, request_id: 1 } }).toArray(),
   ]);
   const ownerOf = new Map(owned.map((o) => [keyOf(o), o]));
   const oldSet = new Set(old.map(keyOf));
@@ -181,7 +185,7 @@ async function assignPass(fromMs) {
       fresh = true;
     }
     if (!to) continue;
-    const res = await col('metadata').updateMany(
+    const res = await col(SCANS).updateMany(
       { ...byKey(env, d), assigned_to: { $exists: false } },
       { $set: { assigned_to: to, assigned_day: day, assigned_at: now, assigned_by: 'auto', ...(sdk === undefined ? {} : { assigned_sdk: sdk }) } },
     );
@@ -225,7 +229,7 @@ async function catchLateEdits() {
   const docs = [];
   for (let i = 0; i < keys.length; i += 1000) {
     docs.push(
-      ...(await col('metadata')
+      ...(await col(SCANS)
         .find(
           { ...byKeys(keys.slice(i, i + 1000)), assigned_to: { $exists: true } },
           { projection: { env_id: 1, request_id: 1, assigned_to: 1, assigned_day: 1, assigned_sdk: 1 } },
@@ -242,7 +246,7 @@ async function catchLateEdits() {
     if (!f?.sdk) continue;
     const d = owned.get(k);
     // Conditional on the old mark → with several backend copies only one does the swap.
-    const res = await col('metadata').updateMany(
+    const res = await col(SCANS).updateMany(
       { ...byKey(k, d), assigned_to: d.assigned_to, assigned_sdk: d.assigned_sdk === false ? false : { $exists: false } },
       { $set: { assigned_sdk: true } },
     );
@@ -262,7 +266,7 @@ async function swapLate(key, d, active) {
   const to = active.filter((m) => m.id !== from).sort((a, b) => (c.get(a.id) ?? NONE).sdk - (c.get(b.id) ?? NONE).sdk)[0]?.id;
   if (!to || (c.get(from) ?? NONE).sdk - (c.get(to) ?? NONE).sdk < 2) return false;
   // Newest untouched normal capture of the other person goes back (least likely being worked on).
-  const theirs = await col('metadata')
+  const theirs = await col(SCANS)
     .find({ assigned_day: day, assigned_to: to, assigned_sdk: false }, { projection: { env_id: 1, request_id: 1 } })
     .sort({ _id: -1 })
     .limit(50)
@@ -274,14 +278,15 @@ async function swapLate(key, d, active) {
   });
   if (!back && active.some((m) => m.id === from)) return false; // nothing to give back → later captures even it out
   const set = (owner) => ({ $set: { assigned_to: owner, assigned_at: new Date(), assigned_by: 'auto' } });
-  const res = await col('metadata').updateMany({ ...byKey(key, d), assigned_to: from }, set(to));
-  if (res.modifiedCount && back) await col('metadata').updateMany({ ...byKey(keyOf(back), back), assigned_to: to }, set(from));
+  const res = await col(SCANS).updateMany({ ...byKey(key, d), assigned_to: from }, set(to));
+  if (res.modifiedCount && back) await col(SCANS).updateMany({ ...byKey(keyOf(back), back), assigned_to: to }, set(from));
   counts.delete(day);
   return res.modifiedCount > 0;
 }
 
 /** Assign everything pending now (serialised). Live poller awaits this before announcing. */
 export function assignNow() {
+  if (PD) return Promise.resolve(0); // backup data: only by hand (Balance past days / Move)
   running ??= (async () => {
     try {
       // Re-read team now and then (changed on another backend copy?) → if it changed: recount + full sweep.
@@ -345,8 +350,9 @@ async function tick() {
 
 /** Boot: index + start the always-on assigner. */
 export async function startAssigner() {
+  if (PD) return console.log('[split] backup data: automatic assigning off');
   try {
-    await col('metadata').createIndex({ assigned_to: 1 });
+    await col(SCANS).createIndex({ assigned_to: 1 });
   } catch (e) {
     console.warn(`[split] index: ${e.message}`);
   }
@@ -394,10 +400,10 @@ async function totals(fresh = false) {
   return out;
 }
 async function countTotals(day) {
-  const rows = await col('metadata')
+  const rows = await col(SCANS)
     .aggregate([
-      { $match: { assigned_to: { $exists: true }, ...(day ? { assigned_day: day } : {}) } },
-      { $group: { _id: { a: '$assigned_to', e: KEY_EXPR } } },
+      { $match: dashed({ assigned_to: { $exists: true }, ...(day ? { assigned_day: day } : {}) }) },
+      { $group: { _id: { a: `$${dash('assigned_to')}`, e: KEY_EXPR } } },
       { $group: { _id: '$_id.a', n: { $sum: 1 } } },
     ])
     .toArray();
@@ -497,15 +503,17 @@ export async function divideDays({ fromDay, toDay, dry }, by) {
   if (!active.length) throw new HttpError(400, 'Add people to the team first');
   const { start } = istWindow(fromDay, fromDay);
   const { end } = istWindow(toDay, toDay);
-  const projection = { env_id: 1, request_id: 1, started_at: 1, timestamp: 1, assigned_to: 1, assigned_day: 1, assigned_sdk: 1 };
+  const projection = { env_id: 1, request_id: 1, [PD ? 'created_at' : 'started_at']: 1, timestamp: 1, ...dashed({ assigned_to: 1, assigned_day: 1, assigned_sdk: 1 }) };
+  const range = { $gte: start, $lte: end };
   const [inWindow, assigned] = await Promise.all([
-    col('metadata')
+    col(SCANS)
       .find(
-        { env_id: { $type: 'string' }, $or: [{ timestamp: { $gte: start, $lte: end } }, { started_at: { $gte: start, $lte: end } }] },
+        { env_id: { $type: 'string' }, ...(PD ? { created_at: range } : { $or: [{ timestamp: range }, { started_at: range }] }) },
         { projection },
       )
+      .map(flat)
       .toArray(),
-    col('metadata').find({ assigned_day: { $gte: fromDay, $lte: toDay }, assigned_to: { $exists: true } }, { projection }).toArray(),
+    col(SCANS).find(dashed({ assigned_day: { $gte: fromDay, $lte: toDay }, assigned_to: { $exists: true } }), { projection }).map(flat).toArray(),
   ]);
   // Units: key → { doc, t, owner, day, flag }
   const units = new Map();
@@ -523,8 +531,8 @@ export async function divideDays({ fromDay, toDay, dry }, by) {
   // Owner may sit on a doc outside the window (retake another day).
   const keys = [...free.keys()];
   for (let i = 0; i < keys.length; i += 1000) {
-    const more = await col('metadata')
-      .find({ ...byKeys(keys.slice(i, i + 1000)), assigned_to: { $exists: true } }, { projection: { _id: 0, env_id: 1, request_id: 1 } })
+    const more = await col(SCANS)
+      .find({ ...byKeys(keys.slice(i, i + 1000)), ...dashed({ assigned_to: { $exists: true } }) }, { projection: { _id: 0, env_id: 1, request_id: 1 } })
       .toArray();
     for (const d of more) free.delete(keyOf(d));
   }
@@ -563,12 +571,12 @@ export async function divideDays({ fromDay, toDay, dry }, by) {
     ops.push({
       updateMany: {
         // Owner changed meanwhile → left alone.
-        filter: { ...byKey(key, u.doc), assigned_to: u.owner ?? { $exists: false } },
-        update: { $set: { assigned_sdk: u.sdk, ...(to ? { assigned_to: to, assigned_day: u.day, assigned_at: now, assigned_by: by.id } : {}) } },
+        filter: { ...byKey(key, u.doc), ...dashed({ assigned_to: u.owner ?? { $exists: false } }) },
+        update: { $set: dashed({ assigned_sdk: u.sdk, ...(to ? { assigned_to: to, assigned_day: u.day, assigned_at: now, assigned_by: by.id } : {}) }) },
       },
     });
   }
-  for (let i = 0; i < ops.length; i += 500) await col('metadata').bulkWrite(ops.slice(i, i + 500), { ordered: false });
+  for (let i = 0; i < ops.length; i += 500) await col(SCANS).bulkWrite(ops.slice(i, i + 500), { ordered: false });
   await audit(by, 'split.divide', {
     days: { from: null, to: fromDay === toDay ? fromDay : `${fromDay} – ${toDay}` },
     captures: { from: null, to: changes.length },
@@ -582,9 +590,9 @@ export async function move({ from, to, fromDay, toDay }, by) {
   if (from === to) throw new HttpError(400, 'Pick a different person');
   const { members } = await loadTeam();
   if (!members.some((m) => m.id === to)) await addMembers([to], by);
-  const filter = { assigned_to: from, assigned_day: { $gte: fromDay, $lte: toDay } };
-  const envs = [...new Set((await col('metadata').find(filter, { projection: { _id: 0, env_id: 1, request_id: 1 } }).toArray()).map(keyOf))];
-  const res = await col('metadata').updateMany(filter, { $set: { assigned_to: to, assigned_at: new Date(), assigned_by: by.id } });
+  const filter = dashed({ assigned_to: from, assigned_day: { $gte: fromDay, $lte: toDay } });
+  const envs = [...new Set((await col(SCANS).find(filter, { projection: { _id: 0, env_id: 1, request_id: 1 } }).toArray()).map(keyOf))];
+  const res = await col(SCANS).updateMany(filter, { $set: dashed({ assigned_to: to, assigned_at: new Date(), assigned_by: by.id }) });
   await audit(by, 'split.move', {
     owner: { from, to },
     days: { from: null, to: fromDay === toDay ? fromDay : `${fromDay} – ${toDay}` },

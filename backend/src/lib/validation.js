@@ -27,7 +27,7 @@ export const loginSchema = z.object({
   password: z.string().min(1, 'Password is required'),
 });
 
-/** New password rule (temporary by admin + own change). Mirrors frontend utils/validation.ts. */
+/** New password rule (set by NHQ + own change). Mirrors frontend utils/validation.ts. */
 export const newPassword = z
   .string()
   .min(8, 'At least 8 characters')
