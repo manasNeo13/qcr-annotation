@@ -11,18 +11,24 @@ import { repo } from '../repos/index.js';
  *     → { from, to, stores: [{ storeId, total, captureCount, expired, nearExpiry }] }
  *   POST /api/qcr-report/products { storeId, from, to?, after?, limit? (1–5000, default 5000) }
  *     → { from, to, items: [qcr-app rows], next }  (next = cursor for the following page, null at the end)
- * Auth: the trends access token (same secret as /api/qcr-app); NHQ or super_admin only.
+ * Auth: a trends token (same secret as /api/qcr-app). NHQ / super_admin may read any store. Anyone else
+ * needs the report token trends signs for them, whose `report_stores` lists the Azorte stores in their
+ * user config; only those stores are served. An ordinary app token (no list) is refused.
  * Days are IST, at most 31 days; reversed dates are swapped.
  */
 const router = Router();
 
 const NHQ_CATEGORIES = new Set(['nhq', 'super_admin']);
-export function requireNhqToken(req, _res, next) {
-  const category = String(req.appUser?.category || '').toLowerCase();
-  next(NHQ_CATEGORIES.has(category) ? undefined : new HttpError(403, 'Only NHQ users can use this report'));
+/** Throws 403 unless the token's user may read every store in `storeIds`. */
+export function checkReportStores(appUser, storeIds) {
+  if (NHQ_CATEGORIES.has(String(appUser?.category || '').toLowerCase())) return;
+  if (!Array.isArray(appUser?.reportStores)) throw new HttpError(403, 'This token cannot read the store report');
+  const allowed = new Set(appUser.reportStores.map((s) => s.toLowerCase()));
+  const denied = storeIds.filter((s) => !allowed.has(String(s).toLowerCase()));
+  if (denied.length) throw new HttpError(403, `Not allowed for this user: ${denied.join(', ')}`);
 }
 
-router.use(requireAppToken, requireNhqToken);
+router.use(requireAppToken);
 router.use((_req, _res, next) => next(repo.qcrReport ? undefined : new HttpError(501, 'QCR report needs the Mongo data source')));
 
 const objectId = (label) => z.string().trim().regex(/^[a-f0-9]{24}$/i, `${label} must be a 24-character id`);
@@ -59,12 +65,14 @@ export const productsBodySchema = withRange({
 
 router.post('/summary', async (req, res) => {
   const body = parse(summaryBodySchema, req.body ?? {});
+  checkReportStores(req.appUser, body.storeIds);
   const { stores } = await repo.qcrReport.summary(body);
   res.json({ from: body.from, to: body.to, stores });
 });
 
 router.post('/products', async (req, res) => {
   const body = parse(productsBodySchema, req.body ?? {});
+  checkReportStores(req.appUser, [body.storeId]);
   const { items, next } = await repo.qcrReport.products(body);
   res.json({ from: body.from, to: body.to, items, next });
 });

@@ -42,6 +42,9 @@ export function requireAppToken(req, _res, next) {
   }
   // userId is always the user's Mongo _id (24-hex); reject anything else so the DB lookup can't throw.
   if (!/^[a-f0-9]{24}$/i.test(String(p.userId || ''))) return next(new HttpError(401, 'Invalid access token'));
-  req.appUser = { userId: String(p.userId), email: p.email, category: p.category };
+  // reportStores: only on the short report token trends signs for the Azorte store report (store _ids the
+  // user may read there); null on ordinary app tokens.
+  const reportStores = Array.isArray(p.report_stores) ? p.report_stores.map(String) : null;
+  req.appUser = { userId: String(p.userId), email: p.email, category: p.category, reportStores };
   next();
 }

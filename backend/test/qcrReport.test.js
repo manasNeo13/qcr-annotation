@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { ObjectId } from 'mongodb';
 import { istWindow } from '../src/lib/istDay.js';
 import { qcrReportProducts, qcrReportSummary } from '../src/repos/qcrReport.js';
-import { productsBodySchema, requireNhqToken, summaryBodySchema } from '../src/routes/qcrReport.js';
+import { checkReportStores, productsBodySchema, summaryBodySchema } from '../src/routes/qcrReport.js';
 
 const A = '695f552d8735812e5781695c';
 const B = '695f552d8735812e5781695d';
@@ -86,14 +86,15 @@ test('products: next is set on a full page and null on a short one', async () =>
   assert.equal(short.next, null);
 });
 
-test('requireNhqToken: NHQ passes, others get 403', () => {
-  let err = 'unset';
-  requireNhqToken({ appUser: { category: 'NHQ' } }, {}, (e) => { err = e; });
-  assert.equal(err, undefined);
-  requireNhqToken({ appUser: { category: 'super_admin' } }, {}, (e) => { err = e; });
-  assert.equal(err, undefined);
-  requireNhqToken({ appUser: { category: 'admin' } }, {}, (e) => { err = e; });
-  assert.equal(err.status, 403);
+test('checkReportStores: NHQ any store; others only the stores their report token lists', () => {
+  const nhq = { category: 'NHQ', reportStores: null };
+  assert.doesNotThrow(() => checkReportStores(nhq, [A, B]));
+  assert.doesNotThrow(() => checkReportStores({ category: 'super_admin' }, [A]));
+  const manager = { category: 'store_manager', reportStores: [A] };
+  assert.doesNotThrow(() => checkReportStores(manager, [A]));
+  assert.throws(() => checkReportStores(manager, [A, B]), (e) => e.status === 403 && e.message === 'Not allowed for this user: ' + B);
+  // an ordinary app token has no store list: no report data
+  assert.throws(() => checkReportStores({ category: 'store_manager', reportStores: null }, [A]), (e) => e.status === 403 && e.message === 'This token cannot read the store report');
 });
 
 test('bodies: 51 store ids refused, reversed dates swapped, 31 days refused, bad cursor refused', () => {
