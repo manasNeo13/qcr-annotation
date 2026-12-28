@@ -1779,9 +1779,11 @@ const dmyToIso = (v) => {
   const m = /^(\d{2})[-/.](\d{2})[-/.](\d{4})$/.exec(blankText(v) ?? '');
   if (!m) return null;
   const iso = `${m[3]}-${m[2]}-${m[1]}`;
-  return toISODate(new Date(`${iso}T00:00:00Z`)) === iso ? iso : null; // drops 31-02-2026 etc.
+  const d = new Date(`${iso}T00:00:00Z`);
+  if (Number.isNaN(d.getTime())) return null; // month 13, day 00 …: no date instead of a RangeError
+  return toISODate(d) === iso ? iso : null; // drops 31-02-2026 etc.
 };
-function qcrAppRow(sr) {
+export function qcrAppRow(sr) {
   const v = { ...(sr.predicted ?? {}), ...(sr.edited_values ?? {}), ...(sr.dashboard_edited_values ?? {}) };
   const mrpText = blankText(v.mrp);
   const mrp = mrpText != null && Number.isFinite(Number(mrpText)) ? Number(mrpText) : null;
