@@ -21,6 +21,7 @@ import { IST_OFFSET_MS, istDay, istWindow } from '../lib/istDay.js';
 import { NEAR_EXPIRY_PCT, getStatus, startOfToday, toISODate } from '../lib/status.js';
 import { NONE_KEY } from '../lib/validation.js';
 import { safeDecode } from '../lib/safeDecode.js';
+import { qcrReportProducts, qcrReportSummary } from './qcrReport.js';
 
 const ACCESS_TTL_MS = 60_000;
 
@@ -1345,6 +1346,8 @@ const INDEXES = [
   ['metadata', { assigned_at: 1 }],
   // neo_QA mobile app product data (qcrApp.products): store + capture day, optionally user.
   ['session_results', { store_id: 1, created_at: -1 }],
+  // Azorte store report pages (qcrReport.products): sort created_at desc, _id desc with no in-memory sort.
+  ['session_results', { store_id: 1, created_at: -1, _id: -1 }],
 ];
 async function ensureIndexes() {
   for (const [name, keys] of INDEXES) {
@@ -2525,6 +2528,12 @@ export const mongoRepo = {
    */
   qcrApp: {
     products: (args) => qcrAppProducts(db, args),
+  },
+
+  /** Azorte store report for the trends backend (routes/qcrReport.js, repos/qcrReport.js). Read-only. */
+  qcrReport: {
+    summary: (args) => qcrReportSummary(db, args),
+    products: (args) => qcrReportProducts(db, args),
   },
 
   sessionResults: {
