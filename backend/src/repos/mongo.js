@@ -334,7 +334,7 @@ async function addScanTimings(rows) {
     }
     for (const r of rows) {
       const d = latest.get(r.id);
-      Object.assign(r, { requestId: String(d?.request_id ?? '').trim() || null, startedAt: d ? isoOrNull(d.created_at) : null, finishedAt: null, latencyMs: null });
+      Object.assign(r, { envId: r.id, requestId: String(d?.request_id ?? '').trim() || null, startedAt: d ? isoOrNull(d.created_at) : null, finishedAt: null, latencyMs: null });
     }
     return;
   }
@@ -355,6 +355,7 @@ async function addScanTimings(rows) {
   }
   for (const r of rows) {
     const d = latest.get(r.id);
+    r.envId = d?.env_id != null ? String(d.env_id) : r.id; // no scan found → old capture, row id = env_id
     r.requestId = d?.request_id != null ? String(d.request_id) : null;
     r.startedAt = d ? isoOrNull(d.started_at) : null;
     r.finishedAt = d ? isoOrNull(d.finished_at) : null;
@@ -972,6 +973,9 @@ function toDto(r, names) {
         }
       : null,
     grnEdited: !!r.grnEdited,
+    sdkEdited: !!r.sdkEdited,
+    // Someone worked on it (same rule as splitFacts() done).
+    checked: !!(r.approved || r.invalid || r.dashEdited || r.editedBy != null),
     // Approved side (session_results.metadata_status / grn_status). Values changed since → not approved.
     ...(() => {
       const stale = !!r.approvalRaw?.final && diffFields(r.approvalRaw.final, metaOf(r)).length > 0;
@@ -1548,12 +1552,13 @@ const addCounts = (a, b) => {
 
 /** Sum stats results (computeEditStats shape, no detail rows) into one. */
 function mergeStats(list) {
-  const out = { total: 0, invalid: 0, changed: zeroCounts(), bySource: { dashboard: zeroCounts(), sdk: zeroCounts() }, byDay: [], annotators: [] };
+  const out = { total: 0, invalid: 0, sdkAll: 0, changed: zeroCounts(), bySource: { dashboard: zeroCounts(), sdk: zeroCounts() }, byDay: [], annotators: [] };
   const days = new Map();
   const people = new Map();
   for (const s of list) {
     out.total += s.total;
     out.invalid += s.invalid ?? 0;
+    out.sdkAll += s.sdkAll ?? 0;
     addCounts(out.changed, s.changed);
     addCounts(out.bySource.dashboard, s.bySource?.dashboard);
     addCounts(out.bySource.sdk, s.bySource?.sdk);
@@ -1634,12 +1639,12 @@ function buildDay(day) {
     });
     const now = new Date();
     const docs = [...byClient].map(([client, list]) => {
-      const { total, invalid, changed, bySource, byDay, annotators } = computeEditStats(list);
-      return { _id: `${day}|${client}`, day, client, v: DAILY_VER, total, invalid, changed, bySource, byDay, annotators, built_at: now };
+      const { total, invalid, sdkAll, changed, bySource, byDay, annotators } = computeEditStats(list);
+      return { _id: `${day}|${client}`, day, client, v: DAILY_VER, total, invalid, sdkAll, changed, bySource, byDay, annotators, built_at: now };
     });
     await col(DAILY).deleteMany({ day });
     try {
-      await col(DAILY).insertMany([...docs, { _id: `${day}|${BUILT}`, day, client: BUILT, v: DAILY_VER, built_at: now }], { ordered: false });
+      await col(DAILY).insertMany([...docs, { _id: `${day}|${BUILT}`, day, client: BUILT, v: DAILY_VER, sdk_all: true, built_at: now }], { ordered: false });
     } catch (e) {
       if (e.code !== 11000) throw e; // another server built the same day at once → theirs is as good
     }
@@ -1685,16 +1690,22 @@ function warmDaily() {
   setInterval(run, 10 * 60_000).unref();
 }
 
+/**
+ * stats_daily days saved before sdkAll existed count as not built. Flag instead of a DAILY_VER bump: an older
+ * server on the same DB would reject a new version and both would keep rebuilding each other's days.
+ */
+const builtOk = (name) => (name === DAILY ? { sdk_all: true } : {});
+
 /** Days never built (or built by an older version) → can't answer from saved data. */
 async function missingDays(days, name = DAILY, ver = DAILY_VER) {
-  const marks = await col(name).find({ _id: { $in: days.map((d) => `${d}|${BUILT}`) } }, { projection: { v: 1, day: 1 } }).toArray();
+  const marks = await col(name).find({ _id: { $in: days.map((d) => `${d}|${BUILT}`) }, ...builtOk(name) }, { projection: { v: 1, day: 1 } }).toArray();
   const ok = new Set(marks.filter((m) => m.v === ver).map((m) => m.day));
   return days.filter((d) => !ok.has(d));
 }
 
 /** Days needing a (re)build: missing, old version, or too old for how recent the day is. */
 async function staleDays(days, name = DAILY, ver = DAILY_VER) {
-  const marks = await col(name).find({ _id: { $in: days.map((d) => `${d}|${BUILT}`) } }, { projection: { v: 1, day: 1, built_at: 1 } }).toArray();
+  const marks = await col(name).find({ _id: { $in: days.map((d) => `${d}|${BUILT}`) }, ...builtOk(name) }, { projection: { v: 1, day: 1, built_at: 1 } }).toArray();
   const at = new Map(marks.filter((m) => m.v === ver).map((m) => [m.day, m.built_at.getTime()]));
   const now = Date.now();
   const recent = istDay(new Date(now - 3 * DAY_MS));

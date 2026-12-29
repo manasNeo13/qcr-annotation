@@ -87,8 +87,9 @@ export function editedPage(docs, { changed, editor, status = 'all', page = 1, pa
 }
 
 /**
- * docs → { total, invalid, changed, bySource, byDay, annotators, rows? }.
+ * docs → { total, invalid, sdkAll, changed, bySource, byDay, annotators, rows? }.
  * Images marked invalid are left out of everything (total too); `invalid` = how many were left out.
+ * sdkAll = SDK edited images INCLUDING invalid ones (= "SDK edited" filter in the table and the split).
  * bySource.{dashboard,sdk}[field] = images where that source changed the field (any save; revert still counts).
  * annotators[].changed = images where THEY changed a field (a later revert still counts).
  */
@@ -146,6 +147,7 @@ export function computeEditStats(all, { detail = false } = {}) {
         saves: list.length,
         lastEditedAt: list.length ? d.updatedAt : null,
         assignedTo: d.assignedTo ?? null,
+        checked: !!d.checked,
       });
     }
   }
@@ -153,6 +155,7 @@ export function computeEditStats(all, { detail = false } = {}) {
   return {
     total: docs.length,
     invalid: all.length - docs.length,
+    sdkAll: all.filter((d) => d.sdkEdited).length,
     changed,
     bySource,
     byDay: [...days.values()].sort((a, b) => a.date.localeCompare(b.date)),

@@ -271,6 +271,10 @@ export interface StatsRow {
   lastEditedAt: string | null;
   /** New scans only (latest recapture); old captures → null/missing. */
   requestId?: string | null;
+  /** Capture id (env_id) of the shown scan. */
+  envId?: string | null;
+  /** The team worked on it (edited or approved without a change). */
+  checked?: boolean;
   assignedTo?: string | null;
   startedAt?: string | null;
   finishedAt?: string | null;
@@ -286,6 +290,8 @@ export interface EditStats {
   total: number;
   /** Images marked invalid → not in total or any count. */
   invalid?: number;
+  /** SDK edited images, invalid ones included (= "SDK edited" filter in the table and the split). */
+  sdkAll?: number;
   /** Images where final ≠ OCR (any source). */
   changed: FieldCounts;
   /** Images where that source changed the field (a later revert still counts). */

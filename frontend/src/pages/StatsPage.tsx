@@ -471,7 +471,7 @@ export default function StatsPage() {
               onClick={() => setExportOpen(true)}
               disabled={!data || !total}
             >
-              Export CSV
+              Download Excel
             </Button>
           )}
         </Box>
@@ -527,6 +527,11 @@ export default function StatsPage() {
                 <ToggleButton value="edit">Edit %</ToggleButton>
               </ToggleButtonGroup>
             </Box>
+            {data.sdkAll != null && (
+              <Typography sx={{ mb: 0.75, color: colors.textDark }}>
+                <b>{data.sdkAll} SDK edited</b> in total: {data.bySource.sdk.any} counted + {data.sdkAll - data.bySource.sdk.any} invalid
+              </Typography>
+            )}
             <Typography sx={{ fontSize: 12.5, color: colors.muted, mb: 1.25 }}>
               {mode === 'edit'
                 ? 'Edit % = images where the OCR value was edited ÷ total images. Accuracy = 100% − Edit %.'

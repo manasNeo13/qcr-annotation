@@ -2,7 +2,6 @@
  * Edit stats helpers. computeEditStats mirrors backend lib/editStats.js (mock mode only).
  * Changed = original OCR (history[0]) ≠ current, per field, after normalising.
  */
-import { LATENCY_KEYS } from '../types';
 import type {
   AnnotatorStats,
   DayStats,
@@ -156,7 +155,11 @@ export const toCsv = (lines: Cell[][]) => lines.map((l) => l.map(esc).join(','))
 
 /** Browser download. BOM so Excel reads UTF-8 (₹, names). */
 export function downloadCsv(name: string, csv: string) {
-  const url = URL.createObjectURL(new Blob(['﻿', csv], { type: 'text/csv;charset=utf-8' }));
+  downloadBlob(name, new Blob(['﻿', csv], { type: 'text/csv;charset=utf-8' }));
+}
+
+export function downloadBlob(name: string, blob: Blob) {
+  const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
   a.download = name;
@@ -165,40 +168,6 @@ export function downloadCsv(name: string, csv: string) {
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
-
-const countCols = (c: FieldCounts, total: number) =>
-  [...EDIT_FIELDS, 'any' as const].flatMap((k) => [c[k], pct(c[k], total)]);
-const countHead = [...EDIT_FIELDS.map((k) => FIELD_LABELS[k]), 'Any change'].flatMap((l) => [l, `${l} %`]);
-const accCols = (c: FieldCounts, total: number) =>
-  [...EDIT_FIELDS, 'any' as const].flatMap((k) => [c[k], accuracy(c[k], total)]);
-const accHead = [...EDIT_FIELDS.map((k) => FIELD_LABELS[k]), 'All fields'].flatMap((l) => [`${l} edited`, `${l} accuracy`]);
-
-const summaryRow = (s: EditStats, k: EditKey, label: string): Cell[] => [
-  label,
-  accuracy(s.changed[k], s.total),
-  s.changed[k],
-  accuracy(s.bySource.dashboard[k], s.total),
-  s.bySource.dashboard[k],
-  accuracy(s.bySource.sdk[k], s.total),
-  s.bySource.sdk[k],
-];
-
-export const summaryLines = (s: EditStats): Cell[][] => [
-  ['Field', 'Overall accuracy', 'Images edited', 'Dashboard accuracy', 'Dashboard edits', 'SDK accuracy', 'SDK edits'],
-  ['Total images', s.total, '', '', '', '', ''],
-  ...EDIT_FIELDS.map((k) => summaryRow(s, k, FIELD_LABELS[k])),
-  summaryRow(s, 'any', 'All fields'),
-];
-
-export const dayLines = (s: EditStats): Cell[][] => [
-  ['Capture day', 'Total images', ...accHead],
-  ...s.byDay.map((d) => [d.date, d.total, ...accCols(d.changed, d.total)]),
-];
-
-export const annotatorLines = (list: AnnotatorStats[]): Cell[][] => [
-  ['Annotator', 'Images handled', ...countHead],
-  ...list.map((a) => [a.name, a.images, ...countCols(a.changed, a.images)]),
-];
 
 /** ISO/UTC → "24 Nov 2026, 01:45:30 PM" in IST. Bad/empty input passes through. */
 const IST_FMT = new Intl.DateTimeFormat('en-GB', {
@@ -213,23 +182,3 @@ export const toIST = (v: string | null | undefined): string => {
   const p = Object.fromEntries(IST_FMT.formatToParts(d).map((x) => [x.type, x.value]));
   return `${p.day} ${p.month} ${p.year}, ${p.hour}:${p.minute}:${p.second} ${String(p.dayPeriod).toUpperCase()}`;
 };
-
-const latencyHead = (k: (typeof LATENCY_KEYS)[number]) => (k === 'vlm' ? 'Model latency (ms)' : `Latency ${k} (ms)`);
-
-export const detailLines = (rows: StatsRow[]): Cell[][] => [
-  [
-    'Request ID', 'Capture day', 'EAN',
-    'Original batch', 'Final batch', 'Original MRP', 'Final MRP',
-    'Original MFD', 'Final MFD', 'Original expiry', 'Final expiry',
-    'Fields changed', 'Any change', 'Annotators', 'Last edited at',
-    'Started at (IST)', 'Finished at (IST)', ...LATENCY_KEYS.map(latencyHead),
-  ],
-  ...rows.map((r) => [
-    r.requestId ?? '', r.captureDay, r.ean,
-    r.original.batchNumber, r.final.batchNumber, r.original.mrp, r.final.mrp,
-    r.original.mfgDate, r.final.mfgDate, r.original.expiryDate, r.final.expiryDate,
-    r.changed.map((k) => FIELD_LABELS[k]).join(' | '), r.changed.length ? 'Yes' : 'No',
-    r.editors.join(' | '), r.lastEditedAt ?? '',
-    toIST(r.startedAt), toIST(r.finishedAt), ...LATENCY_KEYS.map((k) => r.latencyMs?.[k] ?? ''),
-  ]),
-];

@@ -17,6 +17,7 @@
     "@mui/material": "^9.5.0",
     "@tanstack/react-query": "^5.105.1",
     "dayjs": "^1.11.23",
+    "exceljs": "^4.4.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "react-hook-form": "^7.91.0",
