@@ -31,8 +31,8 @@ export interface HistoryEntry {
   editedAt: string;
 }
 
-export type InvalidReason = 'bad_photo' | 'blurred' | 'low_light';
-/** Image marked invalid by a person → left out of edit stats + accuracy. */
+export type InvalidReason = 'bad_photo' | 'blurred' | 'low_light' | 'no_media';
+/** Marked "Invalid data" by a person → left out of edit stats + accuracy. */
 export interface InvalidInfo {
   reason: InvalidReason | null;
   by: string | null;
@@ -155,6 +155,8 @@ export interface ListParams {
   autoApproved?: boolean;
   /** Filters button: image marked invalid. */
   invalid?: boolean;
+  /** With invalid: only this reason ('none' = marked without one). */
+  reason?: InvalidReason | 'none';
   /** "Left to do" toggle: not finished yet (SDK edited + normal). */
   todo?: boolean;
   /** Show only approved captures. */

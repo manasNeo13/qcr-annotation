@@ -171,7 +171,7 @@ router.patch('/:id', requirePerm('edit_capture'), async (req, res) => {
   res.json(await presentOne(doc));
 });
 
-/** Mark / unmark "Image invalid" → left out of edit stats + accuracy. Body { invalid, reason? }. */
+/** Mark / unmark "Invalid data" → left out of edit stats + accuracy. Body { invalid, reason? }. */
 router.post('/:id/invalid', requirePerm('edit_capture'), async (req, res) => {
   const body = parse(invalidBodySchema, req.body ?? {});
   if (!repo.documents.setInvalid) throw new HttpError(501, 'Marking invalid needs the Mongo data source');

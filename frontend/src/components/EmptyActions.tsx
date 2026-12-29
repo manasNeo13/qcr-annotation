@@ -21,7 +21,7 @@ export default function EmptyActions({ state }: { state: ListState }) {
             setSearch('');
             update({
               q: null, status: null, client: null, changed: null, editor: null, page: null,
-              grnEdited: null, sdkEdited: null, grnUpdated: null, autoApproved: null, invalid: null, todo: null,
+              grnEdited: null, sdkEdited: null, grnUpdated: null, autoApproved: null, invalid: null, reason: null, todo: null,
             });
           }}
         >

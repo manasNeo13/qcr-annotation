@@ -2,11 +2,11 @@ import { Box, Tooltip } from '@mui/material';
 import type { InvalidInfo } from '../types';
 import { INVALID_REASONS } from '../utils/invalid';
 
-/** Small red flag: a person marked this image invalid (not counted in stats / accuracy). */
+/** Small red flag: a person marked this capture as invalid data (not counted in stats / accuracy). */
 export default function InvalidTag({ info, size = 'small' }: { info: InvalidInfo; size?: 'small' | 'medium' }) {
   const why = INVALID_REASONS.find((r) => r.value === info.reason)?.label;
   return (
-    <Tooltip title={`Image invalid${why ? ` — ${why}` : ''}${info.by ? ` · by ${info.by}` : ''}. Not counted in stats or accuracy.`}>
+    <Tooltip title={`Invalid data${why ? ` — ${why}` : ''}${info.by ? ` · by ${info.by}` : ''}. Not counted in stats or accuracy.`}>
       <Box
         component="span"
         sx={{

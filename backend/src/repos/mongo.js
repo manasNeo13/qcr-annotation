@@ -671,7 +671,7 @@ function rowStages(envIds, { from, to } = {}) {
             { $or: [{ $eq: ['$sr.metadata_status', true] }, { $eq: ['$sr.grn_status', true] }] },
           ],
         },
-        // Marked "Image invalid" by a person → out of edit stats + accuracy.
+        // Marked "Invalid data" by a person → out of edit stats + accuracy.
         invalid: { $eq: ['$sr.is_invalid', true] },
         invalidReason: { $ifNull: ['$sr.invalid_reason', null] },
         invalidBy: { $ifNull: ['$sr.invalid_by', null] },
@@ -817,7 +817,7 @@ function filterStages(f) {
     ...(f.sdkEdited ? [{ $match: { sdkEdited: true } }] : []),
     ...(f.grnUpdated ? [{ $match: { grnUpdated: true } }] : []),
     ...(f.autoApproved ? [{ $match: { autoApproved: true } }] : []),
-    ...(f.invalid ? [{ $match: { invalid: true } }] : []),
+    ...(f.invalid ? [{ $match: { invalid: true, ...(f.reason ? { invalidReason: f.reason === 'none' ? null : f.reason } : {}) } }] : []),
     ...(f.approved ? [{ $match: { approved: true } }] : []),
   ];
 }
@@ -1157,7 +1157,7 @@ const STATUS_OF = {
   grn: { metadata_status: false, grn_status: true, typed_status: false },
   auto: { metadata_status: true, grn_status: true, typed_status: false },
 };
-const INVALID_MSG = 'Image is marked invalid — undo that first';
+const INVALID_MSG = 'Marked as invalid data — undo that first';
 const NOT_APPROVED = { metadata_status: false, grn_status: false, typed_status: false };
 
 /**
@@ -2593,7 +2593,7 @@ export const mongoRepo = {
     },
 
     /**
-     * "Image invalid" (bad photo / not for this project) → session_results.is_invalid + who / when / optional reason,
+     * "Invalid data" (bad photo / no photo or video / not for this project) → session_results.is_invalid + who / when / optional reason,
      * approval removed. Left out of edit stats + accuracy, never auto approved. invalid false → fields removed again
      * (values = GRN → auto approved like any other capture).
      */

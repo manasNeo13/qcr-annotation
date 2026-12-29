@@ -140,7 +140,7 @@ async function drawPhoto(ctx, buf, x, y, w, h) {
 }
 
 /** session_results.invalid_reason → words on the image. */
-const INVALID_TEXT = { bad_photo: 'Bad photo', blurred: 'Blurred', low_light: 'Low light' };
+const INVALID_TEXT = { bad_photo: 'Bad photo', blurred: 'Blurred', low_light: 'Low light', no_media: 'No image/video present' };
 
 /**
  * @param {object} row   from repo.documents.plotRows

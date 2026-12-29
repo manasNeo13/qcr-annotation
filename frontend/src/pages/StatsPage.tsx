@@ -500,7 +500,7 @@ export default function StatsPage() {
         <Paper sx={{ mt: 2, py: 8, px: 3, textAlign: 'center', color: 'text.secondary' }}>
           <InboxIcon sx={{ fontSize: 48, color: colors.subtle }} />
           <Typography variant="h5" sx={{ mt: 1 }}>
-            {data?.invalid ? `Only invalid images in this range (${data.invalid})` : 'No captures in this range'}
+            {data?.invalid ? `Only invalid data in this range (${data.invalid})` : 'No captures in this range'}
           </Typography>
           <Typography>Pick another date or client.</Typography>
         </Paper>

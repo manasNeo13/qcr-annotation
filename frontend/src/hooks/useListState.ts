@@ -4,6 +4,7 @@ import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import dayjs from 'dayjs';
 import { api } from '../api';
 import type { DayScope, EditKey, ListFilter, StatusFilter } from '../types';
+import { REASON_FILTERS } from '../utils/invalid';
 import { FILTERS } from '../utils/status';
 import { readDateMemory, saveDateMemory } from './dateMemory';
 
@@ -11,7 +12,7 @@ const isStatus = (v: string | null): v is StatusFilter => FILTERS.some((f) => f.
 const DEFAULTS: Record<string, string> = { page: '1', status: 'all', q: '' };
 
 /** URL keys that describe the list view (carried into drill-down + detail page). */
-export const VIEW_KEYS = ['q', 'status', 'from', 'to', 'all', 'client', 'changed', 'editor', 'day', 'grnEdited', 'sdkEdited', 'grnUpdated', 'autoApproved', 'invalid', 'approved', 'todo'] as const;
+export const VIEW_KEYS = ['q', 'status', 'from', 'to', 'all', 'client', 'changed', 'editor', 'day', 'grnEdited', 'sdkEdited', 'grnUpdated', 'autoApproved', 'invalid', 'reason', 'approved', 'todo'] as const;
 const EDIT_KEYS: EditKey[] = ['batch', 'mrp', 'mfd', 'expiry', 'any'];
 const isEditKey = (v: string | null): v is EditKey => EDIT_KEYS.includes(v as EditKey);
 
@@ -28,13 +29,13 @@ export function carryParams(params: URLSearchParams, drop: string[] = [], extra:
 
 /** Edit Stats link keeping date range + client + open drill-down section (changed/editor/day/page). */
 export function statsPath(params: URLSearchParams) {
-  const s = carryParams(params, ['q', 'status', 'grnEdited', 'sdkEdited', 'grnUpdated', 'autoApproved', 'invalid', 'todo'], params.get('page') ? { page: params.get('page')! } : {}).toString();
+  const s = carryParams(params, ['q', 'status', 'grnEdited', 'sdkEdited', 'grnUpdated', 'autoApproved', 'invalid', 'reason', 'todo'], params.get('page') ? { page: params.get('page')! } : {}).toString();
   return `/stats${s ? `?${s}` : ''}`;
 }
 
 /** Accuracy page link keeping date range + client. */
 export function accuracyPath(params: URLSearchParams) {
-  const s = carryParams(params, ['q', 'status', 'approved', 'changed', 'editor', 'day', 'grnEdited', 'sdkEdited', 'grnUpdated', 'autoApproved', 'invalid', 'todo']).toString();
+  const s = carryParams(params, ['q', 'status', 'approved', 'changed', 'editor', 'day', 'grnEdited', 'sdkEdited', 'grnUpdated', 'autoApproved', 'invalid', 'reason', 'todo']).toString();
   return `/accuracy${s ? `?${s}` : ''}`;
 }
 
@@ -64,6 +65,7 @@ export function readFilter(params: URLSearchParams, scoped = true): ListFilter {
     grnUpdated: params.get('grnUpdated') === '1' ? true : undefined,
     autoApproved: params.get('autoApproved') === '1' ? true : undefined,
     invalid: params.get('invalid') === '1' ? true : undefined,
+    reason: params.get('invalid') === '1' ? REASON_FILTERS.find((r) => r.value === params.get('reason'))?.value : undefined,
     todo: params.get('todo') === '1' ? true : undefined,
     approved: params.get('approved') === '1' ? true : undefined,
   };

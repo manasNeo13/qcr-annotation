@@ -432,14 +432,14 @@ function DocumentDetail({ id }: { id: string }) {
     },
   });
 
-  // "Image invalid": left out of edit stats + accuracy. Marked → next capture; undo stays here.
+  // "Invalid data": left out of edit stats + accuracy. Marked → next capture; undo stays here.
   const [invalidMenu, setInvalidMenu] = useState<HTMLElement | null>(null);
   const invalidMutation = useMutation({
     mutationFn: (v: { invalid: boolean; reason?: InvalidReason }) => api.setInvalid(id, v.invalid, v.reason),
     onSuccess: (updated: DocumentItem, v) => {
       qc.setQueryData(['document', id], updated);
       for (const k of ['documents', 'groups', 'edit-stats', 'accuracy']) qc.invalidateQueries({ queryKey: [k] });
-      toast.success(v.invalid ? 'Marked invalid' : 'Image is valid again');
+      toast.success(v.invalid ? 'Marked as invalid data' : 'Data is valid again');
       if (!v.invalid) return;
       setVals(EMPTY);
       setBlanks(NO_BLANKS);
@@ -520,7 +520,7 @@ function DocumentDetail({ id }: { id: string }) {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement;
       if (t.closest('[role=dialog]') && !t.closest('[data-viewer-full]')) return;
-      if (t.closest('[role=menu]')) return; // "Image invalid" menu handles its own keys
+      if (t.closest('[role=menu]')) return; // "Invalid data" menu handles its own keys
       const mod = e.ctrlKey || e.metaKey;
       if (fullRef.current && e.key === 'Escape') return; // full screen closes itself
       if (mod && e.key.toLowerCase() === 's') {
@@ -686,7 +686,7 @@ function DocumentDetail({ id }: { id: string }) {
             ) : undefined
           }
         >
-          <b>Image invalid</b>
+          <b>Invalid data</b>
           {doc.invalid.reason ? ` · ${INVALID_REASONS.find((r) => r.value === doc.invalid?.reason)?.label ?? doc.invalid.reason}` : ''}
           {doc.invalid.by ? ` · by ${doc.invalid.by}` : ''}
           {doc.invalid.at ? ` · ${formatDateTime(doc.invalid.at)}` : ''}
@@ -763,7 +763,7 @@ function DocumentDetail({ id }: { id: string }) {
           {/* New scans only (old captures have no result to mark). */}
           {doc.images && (
             <>
-              <Tooltip title="Bad photo or not for this project — left out of stats and accuracy">
+              <Tooltip title="Bad or missing photo, or not for this project — left out of stats and accuracy">
                 <span>
                   <Button
                     size="small"
@@ -775,7 +775,7 @@ function DocumentDetail({ id }: { id: string }) {
                     startIcon={invalidMutation.isPending ? <CircularProgress size={14} color="inherit" /> : <InvalidIcon />}
                     sx={{ whiteSpace: 'nowrap' }}
                   >
-                    Image invalid
+                    Invalid data
                   </Button>
                 </span>
               </Tooltip>

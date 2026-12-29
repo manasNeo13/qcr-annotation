@@ -18,8 +18,8 @@ export const metadataSchema = z
 
 export const updateBodySchema = z.object({ metadata: metadataSchema }).strict();
 
-/** Image invalid (bad photo / not for this project). invalid false = undo. Reason optional. */
-export const INVALID_REASONS = ['bad_photo', 'blurred', 'low_light'];
+/** Invalid data (bad photo / no photo or video / not for this project). invalid false = undo. Reason optional. */
+export const INVALID_REASONS = ['bad_photo', 'blurred', 'low_light', 'no_media'];
 export const invalidBodySchema = z.object({ invalid: z.boolean(), reason: z.enum(INVALID_REASONS).nullish() }).strict();
 
 export const loginSchema = z.object({
@@ -69,8 +69,10 @@ const listBase = z.object({
   sdkEdited: z.string().optional().transform((v) => v === 'true' || v === '1'),
   grnUpdated: z.string().optional().transform((v) => v === 'true' || v === '1'),
   autoApproved: z.string().optional().transform((v) => v === 'true' || v === '1'),
-  // Marked "Image invalid" by a person.
+  // Marked "Invalid data" by a person.
   invalid: z.string().optional().transform((v) => v === 'true' || v === '1'),
+  // With invalid: only this reason ('none' = marked without a reason).
+  reason: z.enum([...INVALID_REASONS, 'none']).optional(),
   // "Left to do" toggle: captures nobody finished yet (add sdkEdited for only those).
   todo: z.string().optional().transform((v) => v === 'true' || v === '1'),
   // Approved filter: only captures approved (Model / GRN / edited).

@@ -22,6 +22,7 @@ import { api } from '../api';
 import { useAccess } from '../auth/useAccess';
 import type { ListState } from '../hooks/useListState';
 import type { StatusFilter } from '../types';
+import { REASON_FILTERS } from '../utils/invalid';
 import { FILTERS } from '../utils/status';
 import { colors } from '../theme';
 import { NO_CLIENT, clientLabel } from '../utils/clients';
@@ -35,7 +36,7 @@ interface Props {
   state: ListState;
   counts?: Record<StatusFilter, number>;
   searchPlaceholder: string;
-  /** "Left to do" toggle + Filters button: SDK edited / GRN edited / GRN updated / Auto approved / Image invalid (everyone) + Client (NHQ + split team). */
+  /** "Left to do" toggle + Filters button: SDK edited / GRN edited / GRN updated / Auto approved / Invalid data (everyone) + Client (NHQ + split team). */
   showScope?: boolean;
 }
 
@@ -88,7 +89,7 @@ const FLAGS = [
   { key: 'grnEdited', label: 'GRN edited' },
   { key: 'grnUpdated', label: 'GRN updated' },
   { key: 'autoApproved', label: 'Auto approved' },
-  { key: 'invalid', label: 'Image invalid' },
+  { key: 'invalid', label: 'Invalid data' },
 ] as const;
 
 /** One "Filters" button → popover: client select (if allowed) + tick boxes (lists only). */
@@ -100,7 +101,7 @@ function FiltersButton({ state, client, flags }: { state: ListState; client: boo
   const clear = () =>
     update({
       ...(client ? { client: null } : {}),
-      ...(flags ? { grnEdited: null, sdkEdited: null, grnUpdated: null, autoApproved: null, invalid: null } : {}),
+      ...(flags ? { grnEdited: null, sdkEdited: null, grnUpdated: null, autoApproved: null, invalid: null, reason: null } : {}),
       page: 1,
     });
   return (
@@ -144,11 +145,29 @@ function FiltersButton({ state, client, flags }: { state: ListState; client: boo
                     <Checkbox
                       size="small"
                       checked={!!filter[f.key]}
-                      onChange={(e) => update({ [f.key]: e.target.checked ? '1' : null, page: 1 })}
+                      onChange={(e) => update({ [f.key]: e.target.checked ? '1' : null, ...(f.key === 'invalid' ? { reason: null } : {}), page: 1 })}
                     />
                   }
                 />
               ))}
+              {filter.invalid && (
+                <TextField
+                  select
+                  size="small"
+                  label="Reason"
+                  value={filter.reason ?? ALL}
+                  onChange={(e) => update({ reason: e.target.value, page: 1 })}
+                  sx={{ mt: 1.5 }}
+                  slotProps={selectSlots}
+                >
+                  <MenuItem value={ALL}>All reasons</MenuItem>
+                  {REASON_FILTERS.map((r) => (
+                    <MenuItem key={r.value} value={r.value}>
+                      {r.label}
+                    </MenuItem>
+                  ))}
+                </TextField>
+              )}
             </Box>
           )}
         </Box>

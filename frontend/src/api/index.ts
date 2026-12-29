@@ -128,7 +128,7 @@ const real = {
       body: JSON.stringify({ source }),
     }),
 
-  /** Mark (reason optional) / unmark "Image invalid". */
+  /** Mark (reason optional) / unmark "Invalid data". */
   setInvalid: (id: string, invalid: boolean, reason?: InvalidReason) =>
     request<DocumentItem>(`/documents/${encodeURIComponent(id)}/invalid`, {
       method: 'POST',
