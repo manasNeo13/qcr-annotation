@@ -392,7 +392,8 @@ function DocumentDetail({ id }: { id: string }) {
           toast(dir === 'next' ? 'This is the last capture in the list' : 'This is the first capture in the list');
           return false;
         }
-        const at = nb.index >= 0 ? nb.index + (dir === 'next' ? 1 : -1) : -1;
+        // gap = this capture left the list (finished) → neighbours sit right around its old place.
+        const at = nb.index >= 0 ? nb.index + (dir === 'next' ? 1 : -1) : nb.gap != null ? nb.gap - (dir === 'next' ? 0 : 1) : -1;
         openCapture(target, focus, at >= 0 ? { serial: nb.total - at, total: nb.total } : null);
         return true;
       } catch (e) {

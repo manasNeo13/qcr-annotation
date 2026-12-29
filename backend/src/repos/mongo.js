@@ -732,7 +732,7 @@ function rowStages(envIds, { from, to } = {}) {
 }
 
 /** List filters that need values from session_results (status, search, drill, Filters button) → full rows needed. */
-const VALUE_FILTERS = ['q', 'ean', 'batch', 'grnEdited', 'sdkEdited', 'grnUpdated', 'autoApproved', 'invalid', 'approved'];
+const VALUE_FILTERS = ['q', 'ean', 'batch', 'grnEdited', 'sdkEdited', 'grnUpdated', 'autoApproved', 'invalid', 'approved', 'todo'];
 const canGoLight = (f) => (f.status ?? 'all') === 'all' && !VALUE_FILTERS.some((k) => f[k]);
 
 /**
@@ -790,14 +790,28 @@ function drillStage({ ean, batch }) {
 const statusCount = (st) => ({ $sum: { $cond: [{ $eq: ['$status', st] }, 1, 0] } });
 const keyOf = (field) => ({ $cond: [{ $eq: [{ $ifNull: [field, ''] }, ''] }, NONE_KEY, { $toString: field }] });
 
+/** "Left to do": not finished (approved / invalid / dashboard-edited), same rule as splitFacts(). No result yet = not editable → out. */
+const TODO = { noResult: { $ne: true }, approved: { $ne: true }, invalid: { $ne: true }, dashEdited: { $ne: true }, editedBy: null };
+
+/** f.keep = row key that stays even when it no longer fits the filters (its place in the list → prev/next after a save). */
+const keeping = (f, stages) => (f.keep ? stages.map((s) => ({ $match: { $or: [s.$match, { _id: f.keep }] } })) : stages);
+
 /** Shared pipeline head: scoped rows + date + search + drill-down. null = nothing in scope. */
 async function filteredRows(f, user) {
   const envIds = await scopedEnvIds(user.id, f);
   if (!envIds.length) return null;
   return [
     ...rowStages(envIds, f),
+    ...keeping(f, filterStages(f)),
+  ];
+}
+
+/** Every value filter as its own $match. */
+function filterStages(f) {
+  return [
     ...searchStage(f.q),
     ...drillStage(f),
+    ...(f.todo ? [{ $match: TODO }] : []),
     ...(f.grnEdited ? [{ $match: { grnEdited: true } }] : []),
     // Filters button.
     ...(f.sdkEdited ? [{ $match: { sdkEdited: true } }] : []),
@@ -2545,7 +2559,7 @@ export const mongoRepo = {
         .aggregate(
           [
             ...head,
-            ...(status === 'all' ? [] : [{ $match: { status } }]),
+            ...keeping(f, status === 'all' ? [] : [{ $match: { status } }]),
             { $sort: { ts: -1, _id: -1 } },
             { $project: { _id: 1 } },
           ],

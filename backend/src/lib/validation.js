@@ -71,6 +71,8 @@ const listBase = z.object({
   autoApproved: z.string().optional().transform((v) => v === 'true' || v === '1'),
   // Marked "Image invalid" by a person.
   invalid: z.string().optional().transform((v) => v === 'true' || v === '1'),
+  // "Left to do" toggle: captures nobody finished yet (add sdkEdited for only those).
+  todo: z.string().optional().transform((v) => v === 'true' || v === '1'),
   // Approved filter: only captures approved (Model / GRN / edited).
   approved: z.string().optional().transform((v) => v === 'true' || v === '1'),
 });

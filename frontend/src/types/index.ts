@@ -155,6 +155,8 @@ export interface ListParams {
   autoApproved?: boolean;
   /** Filters button: image marked invalid. */
   invalid?: boolean;
+  /** "Left to do" toggle: not finished yet (SDK edited + normal). */
+  todo?: boolean;
   /** Show only approved captures. */
   approved?: boolean;
 }
@@ -220,6 +222,8 @@ export interface Neighbors {
   nextId: string | null;
   /** 0-based position in current filter; -1 = not in it. */
   index: number;
+  /** Only when index = -1: how many captures of the list come before this one's old place. */
+  gap?: number;
   total: number;
 }
 

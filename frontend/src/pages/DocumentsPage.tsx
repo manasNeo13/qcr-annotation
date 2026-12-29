@@ -68,7 +68,6 @@ export default function DocumentsPage() {
           counts={data?.counts ?? (needCounts ? counts : undefined)}
           searchPlaceholder="Search EAN, batch no., capture ID…"
           showScope
-          showGrnFilter
         />
         <DocumentTable
           data={data}

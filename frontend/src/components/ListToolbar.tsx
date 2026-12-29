@@ -35,10 +35,8 @@ interface Props {
   state: ListState;
   counts?: Record<StatusFilter, number>;
   searchPlaceholder: string;
-  /** Filters button: SDK edited / GRN updated / Auto approved / Image invalid (everyone) + Client (NHQ + split team). */
+  /** "Left to do" toggle + Filters button: SDK edited / GRN edited / GRN updated / Auto approved / Image invalid (everyone) + Client (NHQ + split team). */
   showScope?: boolean;
-  /** Show "GRN Edited" toggle filter. */
-  showGrnFilter?: boolean;
 }
 
 type ScopePatch = { client?: string | null };
@@ -87,6 +85,7 @@ function ScopeFields({ scope, stack }: { scope: ReturnType<typeof useScope>; sta
 
 const FLAGS = [
   { key: 'sdkEdited', label: 'SDK edited' },
+  { key: 'grnEdited', label: 'GRN edited' },
   { key: 'grnUpdated', label: 'GRN updated' },
   { key: 'autoApproved', label: 'Auto approved' },
   { key: 'invalid', label: 'Image invalid' },
@@ -101,7 +100,7 @@ function FiltersButton({ state, client, flags }: { state: ListState; client: boo
   const clear = () =>
     update({
       ...(client ? { client: null } : {}),
-      ...(flags ? { sdkEdited: null, grnUpdated: null, autoApproved: null, invalid: null } : {}),
+      ...(flags ? { grnEdited: null, sdkEdited: null, grnUpdated: null, autoApproved: null, invalid: null } : {}),
       page: 1,
     });
   return (
@@ -185,10 +184,10 @@ function ScopeFiltersInner({ state }: { state: ListState }) {
  * Single-row toolbar: date · search · (filters) · status.
  * ≥ lg: one row. Smaller: status drops to its own scrollable line.
  */
-export default function ListToolbar({ state, counts, searchPlaceholder, showScope = false, showGrnFilter = false }: Props) {
+export default function ListToolbar({ state, counts, searchPlaceholder, showScope = false }: Props) {
   const { filter, latest, search, setSearch, update, setRange } = state;
   const status = filter.status ?? 'all';
-  const grnOn = !!filter.grnEdited;
+  const todoOn = !!filter.todo;
   const { me } = useAccess();
   const scopeOn = showScope && !!(me?.superAdmin || me?.splitTeam);
 
@@ -245,10 +244,12 @@ export default function ListToolbar({ state, counts, searchPlaceholder, showScop
           gap: 1,
         }}
       >
-        {showGrnFilter && (
+        {showScope && (
           <Button
             size="small"
-            onClick={() => update({ grnEdited: grnOn ? null : '1', page: 1 })}
+            onClick={() => update({ todo: todoOn ? null : '1', page: 1 })}
+            aria-pressed={todoOn}
+            title="Captures not finished yet"
             sx={{
               px: 1.5,
               py: 0.6,
@@ -259,18 +260,18 @@ export default function ListToolbar({ state, counts, searchPlaceholder, showScop
               fontWeight: 700,
               whiteSpace: 'nowrap',
               flexShrink: 0,
-              color: grnOn ? '#fff' : colors.brandDark,
-              bgcolor: grnOn ? colors.primary : colors.brandSoft,
-              border: `1.5px solid ${grnOn ? colors.primary : colors.brand100}`,
-              boxShadow: grnOn ? '0 2px 8px rgba(0,172,105,.25)' : 'none',
+              color: todoOn ? '#fff' : colors.brandDark,
+              bgcolor: todoOn ? colors.primary : colors.brandSoft,
+              border: `1.5px solid ${todoOn ? colors.primary : colors.brand100}`,
+              boxShadow: todoOn ? '0 2px 8px rgba(0,172,105,.25)' : 'none',
               '&:hover': {
-                bgcolor: grnOn ? colors.brandDark : '#d1fae5',
+                bgcolor: todoOn ? colors.brandDark : '#d1fae5',
                 border: `1.5px solid ${colors.primary}`,
               },
               transition: 'all .18s',
             }}
           >
-            GRN Edited
+            Left to do
           </Button>
         )}
         <ToggleButtonGroup

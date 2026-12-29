@@ -124,6 +124,12 @@ router.get('/:id/neighbors', canView, async (req, res) => {
   const { page: _p, pageSize: _s, ...filter } = parse(neighborsQuerySchema, req.query);
   const ids = await orderedIdsFor(filter, req.user);
   const i = ids.indexOf(req.params.id);
+  if (i < 0 && !filter.changed) {
+    // Just finished / edited → left this list. Step on from the place it had. gap = how many captures come before it.
+    const all = await orderedIdsFor({ ...filter, keep: req.params.id }, req.user);
+    const gap = all.indexOf(req.params.id);
+    if (gap >= 0) return res.json({ prevId: all[gap - 1] ?? null, nextId: all[gap + 1] ?? null, index: -1, gap, total: all.length - 1 });
+  }
   res.json({
     prevId: i > 0 ? ids[i - 1] : null,
     nextId: i >= 0 && i < ids.length - 1 ? ids[i + 1] : null,
