@@ -1,9 +1,9 @@
 import { Box, Tooltip } from '@mui/material';
 
-/** Small flag: the shown scan is a retake (several scans share this request id). */
+/** Small flag: the shown scan is a retake (several scans of one capture). */
 export default function RecapturedTag({ size = 'small' }: { size?: 'small' | 'medium' }) {
   return (
-    <Tooltip title="Recaptured — showing the latest retake of this request">
+    <Tooltip title="Recaptured — showing the latest retake">
       <Box
         component="span"
         sx={{

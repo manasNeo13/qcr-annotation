@@ -118,7 +118,7 @@ export default function ExportStatsDialog({ open, onClose, filter, stats }: Prop
       if (picked.summary) sections.push([['Summary'], ...summaryLines(s)]);
       if (picked.days) sections.push([['By capture day'], ...dayLines(s)]);
       if (picked.annotators) sections.push([['By annotator'], ...annotatorLines(people)]);
-      if (picked.detail) sections.push([['Image-level detail'], ...detailLines(rows)]);
+      if (picked.detail) sections.push([['Image-level detail'], ...detailLines(rows, /^reliance/i.test(filter.client ?? ''))]);
 
       const lines = [...head, ...sections.flatMap((sec, i) => (i ? [[], ...sec] : sec))];
       const tag = [filter.from ?? 'all', filter.to && filter.to !== filter.from ? filter.to : '', filter.client, annotator]

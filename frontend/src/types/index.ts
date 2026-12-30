@@ -40,7 +40,7 @@ export interface InvalidInfo {
 }
 
 export interface DocumentItem {
-  /** Row id: request_id for new scans, env_id for old captures. */
+  /** Row id: request_id for new scans, env_id for Reliance and old captures. */
   id: string;
   /** Capture id (env_id) of the shown scan. */
   envId?: string;

@@ -48,7 +48,7 @@ let updBuffer = [];
 export const onNewCaptures = (fn) => listeners.add(fn);
 
 const isActive = () => Date.now() - lastPoll < ACTIVE_MS;
-// key = row id in lists (request_id, or env_id for old captures) → browsers match rows by it.
+// key = row id in lists (lib/rowKey.js) → browsers match rows by it.
 const publicEvent = ({ id, env, key, ts, ean, batch, at }) => ({ id, env, key: key ?? env, ts, ean, batch, at });
 
 function ensureRunning() {

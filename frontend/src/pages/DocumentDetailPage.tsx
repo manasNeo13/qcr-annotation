@@ -941,10 +941,10 @@ function DocumentDetail({ id }: { id: string }) {
               </Box>
               <Typography sx={{ fontSize: 13, color: colors.muted, mt: 0.25 }}>
                 Captured {formatDateTime(doc.createdAt)}
-                {/* New scans: row id = request id (old captures have none). */}
-                {doc.envId && doc.envId !== doc.id && (
+                {/* Row id = request id; Reliance + old captures: env id. */}
+                {doc.envId && (
                   <>
-                    {' · Request ID '}
+                    {doc.envId === doc.id ? ' · Env ID ' : ' · Request ID '}
                     <Box component="span" sx={{ fontFamily: 'ui-monospace, monospace', color: colors.textDark, userSelect: 'all' }}>
                       {doc.id}
                     </Box>
