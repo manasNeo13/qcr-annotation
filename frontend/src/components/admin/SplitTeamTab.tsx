@@ -283,7 +283,7 @@ function AssignerStatus({ a }: { a: SplitAssigner }) {
         {stuck ? 'not running' : `last check ${ago}s ago`}
         {a.lastError ? ` · error: ${a.lastError.message}` : ''}
       </span>
-      <span>Today: {t.found} new found · {t.assigned} shared out · {t.keptShared} kept shared (began before team) · {a.waiting} waiting for SDK edit</span>
+      <span>Today: {t.found} new found · {t.assigned} shared out · {a.waiting} waiting for SDK edit</span>
       <span>Members known: {a.members}</span>
       <span>Server: {a.server} (since {a.bootAt ? formatDateTime(a.bootAt) : '—'})</span>
     </Box>

@@ -8,7 +8,7 @@
  * Deleted captures → `changed` → lists reload quietly (no pill).
  * Edited captures (any app) → `updated` → lists reload quietly, rows glow.
  * Pages can subscribe() to signals (detail page: "this capture changed elsewhere").
- * New captures collect in `pending` (one per capture/env). Pages show a pill and decide when to refresh.
+ * New captures collect in `pending` (one per capture). Pages show a pill and decide when to refresh.
  */
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ApiError, request, USE_MOCK } from '../api/client';
@@ -18,9 +18,9 @@ import { useAccess } from '../auth/useAccess';
 import { refreshLists } from './refresh';
 
 export interface LiveEvent {
-  id: string; // metadata _id
+  id: string; // session_results _id
   env: string; // capture id (env_id)
-  key?: string; // row id in lists: request_id; env_id for Reliance / old captures
+  key?: string; // row id in lists (retake → its first scan's id)
   ts: string; // capture time ISO
   ean: string;
   batch: string;
@@ -82,8 +82,8 @@ export function LiveProvider({ children }: { children: ReactNode }) {
   const add = useCallback((events: LiveEvent[] = []) => {
     if (!events.length) return;
     setPending((cur) => {
-      const map = new Map(cur.map((e) => [e.env, e]));
-      for (const e of events) if (e.env) map.set(e.env, map.get(e.env) ?? e);
+      const map = new Map(cur.map((e) => [e.key ?? e.env, e]));
+      for (const e of events) map.set(e.key ?? e.env, map.get(e.key ?? e.env) ?? e);
       return [...map.values()].slice(-MAX_PENDING);
     });
   }, []);
@@ -112,7 +112,7 @@ export function LiveProvider({ children }: { children: ReactNode }) {
         if (r.stale) refreshLists(qc);
         if (r.events?.length) {
           add(r.events);
-          emit({ kind: 'captures', envs: r.events.map((e) => e.env) });
+          emit({ kind: 'captures', envs: r.events.map((e) => e.key ?? e.env) });
         }
         if (r.updated?.length) {
           // Cached (not open) captures → stale; open detail page decides itself (may have unsaved edits).
@@ -157,7 +157,7 @@ export function LiveProvider({ children }: { children: ReactNode }) {
 
   const dismiss = useCallback((envs: string[]) => {
     const drop = new Set(envs);
-    setPending((cur) => cur.filter((e) => !drop.has(e.env)));
+    setPending((cur) => cur.filter((e) => !drop.has(e.key ?? e.env)));
   }, []);
 
   const flashTimer = useRef<ReturnType<typeof setTimeout>>(undefined);

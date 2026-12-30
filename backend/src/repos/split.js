@@ -3,16 +3,17 @@
  * SDK edited and normal captures are two piles, each divided equally (2026-12-19).
  *
  *   users:    split_team: true, split_joined_at: Date
- *   metadata: assigned_to (user id), assigned_day ('YYYY-MM-DD' IST of capture), assigned_at, assigned_by ('auto' | NHQ id),
+ *   session_results (row docs only, never retakes):
+ *             assigned_to (user id), assigned_day ('YYYY-MM-DD' IST of capture), assigned_at, assigned_by ('auto' | NHQ id),
  *             assigned_sdk (true = counted as SDK edited; missing = assigned before 2026-12-19)
  *
- * - Unit = list row (lib/rowKey.js): request; Reliance (2026-12-30) and old docs without a request → env_id.
- *   All docs of a unit get the same owner; counts = distinct units.
- * - "New" = request whose FIRST metadata doc was inserted after the team started
- *   (start = earliest split_joined_at). Older captures are never assigned → every member sees them.
+ * - Unit = list row (lib/rowKey.js) = one doc. Retakes show on their row → same owner by themselves.
+ * - "New" = inserted after the team started (start = earliest split_joined_at). Older captures are never assigned
+ *   by themselves → every member sees them, unless NHQ balances those days (divideDays).
+ * - Owners used to live in `metadata` → copied over once (copyOwners), before the first assigning.
  * - Assigner runs always (not only while browsers poll): every 30s + right before live announces.
- *   Recapture of an assigned capture → same owner. New capture → waits 2 min (SDK edits land in 30–60s; hidden from
- *   members meanwhile, see memberStage in mongo.js) → member with fewest of its kind (SDK edited / normal) that day.
+ *   New capture → waits 2 min (SDK edits land in 30–60s; hidden from
+ *   members meanwhile, see rowsMatch in mongo.js) → member with fewest of its kind (SDK edited / normal) that day.
  * - SDK edit later than that → catchLateEdits(): swapped with a normal capture if the piles got uneven.
  *   Finished work (approved / dashboard-edited) never moves.
  * - Writes are conditional (assigned_to missing) → never overwrites, safe with several backend copies.
@@ -22,10 +23,10 @@ import os from 'node:os';
 import { ObjectId } from 'mongodb';
 import { HttpError } from '../lib/httpError.js';
 import { istDay, istWindow } from '../lib/istDay.js';
-import { ROW_KEY as KEY_EXPR, docsOfKey as byKey, docsOfKeys as byKeys, rowKeyOf as keyOf } from '../lib/rowKey.js';
+import { ROWS_ONLY, toIds } from '../lib/rowKey.js';
 import { balanceDay } from '../lib/splitBalance.js';
 import { isSuperAdmin, roleKey } from '../lib/permissions.js';
-import { clearAccessCache, getDb, refreshAccess, splitFacts } from './mongo.js';
+import { ROW_KEY_FIELDS, clearAccessCache, getDb, refreshAccess, rowKeysOf, splitFacts } from './mongo.js';
 
 const TICK_MS = 30_000; // same pace as live updates (live also runs it right before announcing)
 const OVERLAP_MS = 120_000;
@@ -37,26 +38,17 @@ const TEAM_TTL_MS = 60_000;
 
 const col = (n) => getDb().collection(n);
 
-/** Assigned docs → unit key → its owner's doc. Two owners on one unit (old data) → highest id, same as the lists ($max). */
-function ownedUnits(docs) {
-  const m = new Map();
-  for (const d of docs) {
-    const cur = m.get(keyOf(d));
-    if (!cur || String(d.assigned_to) > String(cur.assigned_to)) m.set(keyOf(d), d);
-  }
-  return m;
-}
+const OWNED = { ...ROWS_ONLY, assigned_to: { $exists: true } };
 
 let team = null; // { members: [{ id, active, joinedAt }], startId: ObjectId | null }
 let counts = new Map(); // day → Map<userId, { sdk, normal, total }>
 let bookmark = 0; // newest insert time handled (ms)
 let timer = null;
 let running = null; // in-flight assign() promise (serialised)
-const skipped = new Set(); // env ids of OLD captures seen with new docs (recaptures) → not assigned
-const lateSeen = new Map(); // unit key → edited_values already looked at (catchLateEdits)
+const lateSeen = new Map(); // scan id → edited_values already looked at (catchLateEdits)
 let failures = 0;
 // Last assigner run on THIS backend copy (shown in the Split team tab).
-const status = { server: os.hostname(), bootAt: new Date(), lastRunAt: null, lastError: null, members: 0, found: 0, assigned: 0, keptShared: 0, waiting: 0, today: { found: 0, assigned: 0, keptShared: 0 } };
+const status = { server: os.hostname(), bootAt: new Date(), lastRunAt: null, lastError: null, members: 0, found: 0, assigned: 0, waiting: 0, today: { found: 0, assigned: 0 } };
 
 // ── Team ─────────────────────────────────────────────────────────────────
 async function loadTeam() {
@@ -78,13 +70,12 @@ export async function isMember(userId) {
   return (await getTeam()).members.some((m) => m.id === userId);
 }
 
-/** Requests per member for one IST day → { sdk, normal, total }. */
+/** Captures per member for one IST day → { sdk, normal, total }. */
 async function countDay(day) {
-  const rows = await col('metadata')
+  const rows = await col('session_results')
     .aggregate([
-      { $match: { assigned_day: day, assigned_to: { $exists: true } } },
-      { $group: { _id: KEY_EXPR, a: { $max: '$assigned_to' }, sdk: { $max: { $cond: [{ $eq: ['$assigned_sdk', true] }, 1, 0] } } } },
-      { $group: { _id: '$a', n: { $sum: 1 }, sdk: { $sum: '$sdk' } } },
+      { $match: { ...OWNED, assigned_day: day } },
+      { $group: { _id: '$assigned_to', n: { $sum: 1 }, sdk: { $sum: { $cond: [{ $eq: ['$assigned_sdk', true] }, 1, 0] } } } },
     ])
     .toArray();
   return new Map(rows.map((r) => [String(r._id), { sdk: r.sdk, normal: r.n - r.sdk, total: r.n }]));
@@ -97,8 +88,7 @@ async function dayCounts(day) {
 
 // ── Assigner ─────────────────────────────────────────────────────────────
 const timeOf = (d) => {
-  const t = d.started_at ?? d.timestamp;
-  const date = t ? new Date(t) : null;
+  const date = d.created_at ? new Date(d.created_at) : null;
   return date && !Number.isNaN(date.getTime()) ? date : d._id.getTimestamp();
 };
 
@@ -113,91 +103,53 @@ async function pick(day, members, kind) {
   return best;
 }
 
-/** One pass: unassigned docs inserted since `fromMs` (or since team start). Returns envs assigned. */
+/** One pass: unassigned docs inserted since `fromMs` (or since team start). Returns how many got an owner. */
 async function assignPass(fromMs) {
   const { members, startId } = await getTeam();
   const active = members.filter((m) => m.active);
   if (!startId || !active.length) return 0;
   const from = fromMs ? ObjectId.createFromTime(Math.floor(fromMs / 1000)) : startId;
   const lower = from.getTimestamp() > startId.getTimestamp() ? from : startId;
-  const docs = await col('metadata')
-    .find(
-      { _id: { $gte: lower }, assigned_to: { $exists: false }, env_id: { $type: 'string' } },
-      { projection: { env_id: 1, request_id: 1, client: 1, started_at: 1, timestamp: 1 } },
-    )
+  const docs = await col('session_results')
+    .find({ ...ROWS_ONLY, _id: { $gte: lower }, assigned_to: { $exists: false } }, { projection: { created_at: 1 } })
     .sort({ _id: 1 })
     .limit(BATCH)
     .toArray();
-  // First doc per request (insert order) → capture time / day.
-  const envs = new Map(); // unit key → first doc
-  const newest = new Map(); // unit key → newest insert time
+  status.waiting = 0;
+  const ready = [];
+  let firstWaiting = Infinity;
   for (const d of docs) {
-    const k = keyOf(d);
     const at = d._id.getTimestamp().getTime();
     bookmark = Math.max(bookmark, at);
-    if (skipped.has(k)) continue;
-    if (!envs.has(k)) envs.set(k, d);
-    newest.set(k, Math.max(newest.get(k) ?? 0, at));
+    // Just arrived → wait for a possible SDK edit; next ticks must still see it.
+    if (Date.now() - at < WAIT_MS) {
+      firstWaiting = Math.min(firstWaiting, at);
+      status.waiting += 1;
+    } else ready.push(d);
   }
-  status.waiting = 0;
-  if (!envs.size) return 0;
-  const ids = [...envs.keys()];
-  const [owned, old] = await Promise.all([
-    col('metadata')
-      .find({ ...byKeys(ids), assigned_to: { $exists: true } }, { projection: { _id: 0, env_id: 1, request_id: 1, client: 1, assigned_to: 1, assigned_day: 1, assigned_sdk: 1 } })
-      .toArray(),
-    col('metadata').find({ ...byKeys(ids), _id: { $lt: startId } }, { projection: { _id: 0, env_id: 1, request_id: 1, client: 1 } }).toArray(),
-  ]);
-  const ownerOf = ownedUnits(owned);
-  const oldSet = new Set(old.map(keyOf));
-  // Nobody's yet and just arrived → wait for a possible SDK edit; next ticks must still see it.
-  for (const k of [...envs.keys()]) {
-    if (ownerOf.has(k) || oldSet.has(k) || Date.now() - newest.get(k) >= WAIT_MS) continue;
-    bookmark = Math.min(bookmark, envs.get(k)._id.getTimestamp().getTime());
-    envs.delete(k);
-    status.waiting += 1;
-  }
-  status.found += envs.size;
-  const facts = await splitFacts([...envs.keys()].filter((k) => !ownerOf.has(k) && !oldSet.has(k)));
+  bookmark = Math.min(bookmark, firstWaiting);
+  if (!ready.length) return 0;
+  status.found += ready.length;
+  const facts = await splitFacts(ready.map((d) => String(d._id)));
   const now = new Date();
   let n = 0;
-  for (const [env, d] of envs) {
-    const prev = ownerOf.get(env); // owner first: old requests NHQ divided (divideDays) keep their owner
-    if (!prev && oldSet.has(env)) {
-      skipped.add(env); // request began before the team → stays shared
-      status.keptShared += 1;
-      continue;
-    }
-    let to;
-    let day;
-    let fresh = false;
-    let sdk;
-    if (prev) {
-      sdk = prev.assigned_sdk;
-      to = String(prev.assigned_to); // retake → same owner
-      day = prev.assigned_day ?? istDay(timeOf(d));
-    } else {
-      day = istDay(timeOf(d));
-      sdk = !!facts.get(env)?.sdk;
-      to = (await pick(day, active, sdk ? 'sdk' : 'normal'))?.id;
-      fresh = true;
-    }
-    if (!to) continue;
-    const res = await col('metadata').updateMany(
-      { ...byKey(env, d), assigned_to: { $exists: false } },
-      { $set: { assigned_to: to, assigned_day: day, assigned_at: now, assigned_by: 'auto', ...(sdk === undefined ? {} : { assigned_sdk: sdk }) } },
+  for (const d of ready) {
+    const day = istDay(timeOf(d));
+    const sdk = !!facts.get(String(d._id))?.sdk;
+    const kind = sdk ? 'sdk' : 'normal';
+    const to = (await pick(day, active, kind)).id;
+    const res = await col('session_results').updateOne(
+      { _id: d._id, assigned_to: { $exists: false } },
+      { $set: { assigned_to: to, assigned_day: day, assigned_at: now, assigned_by: 'auto', assigned_sdk: sdk } },
     );
-    if (fresh && res.modifiedCount) {
-      const c = await dayCounts(day);
-      const cur = c.get(to) ?? NONE;
-      const kind = sdk ? 'sdk' : 'normal';
-      c.set(to, { ...cur, [kind]: cur[kind] + 1, total: cur.total + 1 });
-    }
+    if (!res.modifiedCount) continue; // another backend copy was faster
+    const c = await dayCounts(day);
+    const cur = c.get(to) ?? NONE;
+    c.set(to, { ...cur, [kind]: cur[kind] + 1, total: cur.total + 1 });
     n += 1;
   }
   status.assigned += n;
-  if (skipped.size > 50_000) skipped.clear();
-  if (n) refreshAccess(); // only new owners added → light refresh, not a full re-read
+  if (n) refreshAccess();
   return n;
 }
 
@@ -213,29 +165,22 @@ async function catchLateEdits() {
   const edits = await col('session_results')
     .find(
       { _id: { $gte: ObjectId.createFromTime(Math.floor((Date.now() - LATE_MS) / 1000)) }, edited_values: { $type: 'object', $ne: {} } },
-      { projection: { env_id: 1, request_id: 1, client_name: 1, edited_values: 1 } },
+      { projection: { ...ROW_KEY_FIELDS, edited_values: 1 } },
     )
     .toArray();
-  const fresh = new Map(); // unit key → edited_values text
-  for (const e of edits) {
-    const k = keyOf(e);
-    const text = JSON.stringify(e.edited_values);
-    if (k && lateSeen.get(k) !== text) fresh.set(k, text);
-  }
-  if (!fresh.size) return;
-  const keys = [...fresh.keys()];
-  const docs = [];
+  const fresh = edits
+    .map((e) => ({ ...e, text: JSON.stringify(e.edited_values) }))
+    .filter((e) => lateSeen.get(String(e._id)) !== e.text);
+  if (!fresh.length) return;
+  const rowOf = await rowKeysOf(fresh); // edit may sit on a retake → its row
+  const owned = new Map();
+  const keys = [...new Set([...rowOf.values()].filter(Boolean))];
   for (let i = 0; i < keys.length; i += 1000) {
-    docs.push(
-      ...(await col('metadata')
-        .find(
-          { ...byKeys(keys.slice(i, i + 1000)), assigned_to: { $exists: true } },
-          { projection: { env_id: 1, request_id: 1, client: 1, assigned_to: 1, assigned_day: 1, assigned_sdk: 1 } },
-        )
-        .toArray()),
-    );
+    const docs = await col('session_results')
+      .find({ ...OWNED, _id: { $in: toIds(keys.slice(i, i + 1000)) } }, { projection: { assigned_to: 1, assigned_day: 1, assigned_sdk: 1 } })
+      .toArray();
+    for (const d of docs) owned.set(String(d._id), d); // no owner yet → the assigner counts it right itself
   }
-  const owned = ownedUnits(docs); // no owner yet → the assigner counts it right itself
   const todo = [...owned].filter(([, d]) => d.assigned_sdk !== true).map(([k]) => k);
   const facts = await splitFacts(todo);
   let moved = false;
@@ -244,40 +189,40 @@ async function catchLateEdits() {
     if (!f?.sdk) continue;
     const d = owned.get(k);
     // Conditional on the old mark → with several backend copies only one does the swap.
-    const res = await col('metadata').updateMany(
-      { ...byKey(k, d), assigned_to: d.assigned_to, assigned_sdk: d.assigned_sdk === false ? false : { $exists: false } },
+    const res = await col('session_results').updateOne(
+      { _id: d._id, assigned_to: d.assigned_to, assigned_sdk: d.assigned_sdk === false ? false : { $exists: false } },
       { $set: { assigned_sdk: true } },
     );
     if (!res.modifiedCount) continue;
     counts.delete(d.assigned_day);
-    if (d.assigned_sdk === false && !f.done && (await swapLate(k, d, active))) moved = true;
+    if (d.assigned_sdk === false && !f.done && (await swapLate(d, active))) moved = true;
   }
-  for (const [k, text] of fresh) if (owned.has(k)) lateSeen.set(k, text);
+  for (const e of fresh) if (owned.has(rowOf.get(String(e._id)))) lateSeen.set(String(e._id), e.text);
   if (lateSeen.size > 50_000) lateSeen.clear();
   if (moved) clearAccessCache(); // owners changed → full re-read
 }
 
-async function swapLate(key, d, active) {
+async function swapLate(d, active) {
   const from = String(d.assigned_to);
   const day = d.assigned_day;
   const c = await countDay(day);
   const to = active.filter((m) => m.id !== from).sort((a, b) => (c.get(a.id) ?? NONE).sdk - (c.get(b.id) ?? NONE).sdk)[0]?.id;
   if (!to || (c.get(from) ?? NONE).sdk - (c.get(to) ?? NONE).sdk < 2) return false;
   // Newest untouched normal capture of the other person goes back (least likely being worked on).
-  const theirs = await col('metadata')
-    .find({ assigned_day: day, assigned_to: to, assigned_sdk: false }, { projection: { env_id: 1, request_id: 1, client: 1 } })
+  const theirs = await col('session_results')
+    .find({ ...OWNED, assigned_day: day, assigned_to: to, assigned_sdk: false }, { projection: { _id: 1 } })
     .sort({ _id: -1 })
     .limit(50)
     .toArray();
-  const facts = await splitFacts([...new Set(theirs.map(keyOf))]);
+  const facts = await splitFacts(theirs.map((x) => String(x._id)));
   const back = theirs.find((x) => {
-    const f = facts.get(keyOf(x));
+    const f = facts.get(String(x._id));
     return f && !f.done && !f.sdk;
   });
   if (!back && active.some((m) => m.id === from)) return false; // nothing to give back → later captures even it out
   const set = (owner) => ({ $set: { assigned_to: owner, assigned_at: new Date(), assigned_by: 'auto' } });
-  const res = await col('metadata').updateMany({ ...byKey(key, d), assigned_to: from }, set(to));
-  if (res.modifiedCount && back) await col('metadata').updateMany({ ...byKey(keyOf(back), back), assigned_to: to }, set(from));
+  const res = await col('session_results').updateOne({ _id: d._id, assigned_to: from }, set(to));
+  if (res.modifiedCount && back) await col('session_results').updateOne({ _id: back._id, assigned_to: to }, set(from));
   counts.delete(day);
   return res.modifiedCount > 0;
 }
@@ -292,7 +237,6 @@ export function assignNow() {
         await loadTeam();
         if (before !== undefined && before !== team.key) {
           bookmark = 0;
-          skipped.clear();
           clearAccessCache();
         }
         counts = new Map(); // other copies may have assigned too
@@ -300,14 +244,13 @@ export function assignNow() {
       status.lastRunAt = new Date();
       // Running totals for today's IST day (shown in the Split team tab).
       const day = istDay(new Date());
-      if (status.today.day !== day) status.today = { day, found: 0, assigned: 0, keptShared: 0 };
-      const before = { found: status.found, assigned: status.assigned, keptShared: status.keptShared };
+      if (status.today.day !== day) status.today = { day, found: 0, assigned: 0 };
+      const before = { found: status.found, assigned: status.assigned };
       try {
         return await runPasses();
       } finally {
         status.today.found += status.found - before.found;
         status.today.assigned += status.assigned - before.assigned;
-        status.today.keptShared += status.keptShared - before.keptShared;
       }
     } finally {
       running = null;
@@ -316,7 +259,51 @@ export function assignNow() {
   return running;
 }
 
+/**
+ * Once per database: owners saved on `metadata` (before 2026-12-30) → the rows in session_results, so nobody loses
+ * their captures. Only fills rows without an owner. Nothing is assigned before this finished (marker doc saved).
+ */
+let ownersCopied = false;
+async function copyOwners() {
+  if (ownersCopied) return;
+  const mark = { _id: 'owners_from_metadata' };
+  if (!(await col('dashboard_setup').findOne(mark))) {
+    const cursor = col('session_results').aggregate(
+      [
+        { $match: { ...ROWS_ONLY, assigned_to: { $exists: false }, metadata_id: { $type: 'objectId' } } },
+        { $project: { metadata_id: 1 } },
+        {
+          $lookup: { from: 'metadata', localField: 'metadata_id', foreignField: '_id', as: 'm' },
+        },
+        { $project: { m: { $arrayElemAt: ['$m', 0] } } },
+        { $match: { 'm.assigned_to': { $exists: true } } },
+        { $project: Object.fromEntries(OWNER_FIELDS.map((k) => [`m.${k}`, 1])) },
+      ],
+      { allowDiskUse: true },
+    );
+    let ops = [];
+    let n = 0;
+    const flush = async () => {
+      if (ops.length) n += (await col('session_results').bulkWrite(ops, { ordered: false })).modifiedCount;
+      ops = [];
+    };
+    for await (const d of cursor) {
+      ops.push({ updateOne: { filter: { _id: d._id, assigned_to: { $exists: false } }, update: { $set: d.m } } });
+      if (ops.length >= 1000) await flush();
+    }
+    await flush();
+    await col('dashboard_setup').updateOne(mark, { $set: { at: new Date(), copied: n } }, { upsert: true });
+    console.log(`[split] owners copied to session_results: ${n}`);
+    counts = new Map();
+    pastCache = null;
+    clearAccessCache();
+  }
+  ownersCopied = true;
+}
+const OWNER_FIELDS = ['assigned_to', 'assigned_day', 'assigned_at', 'assigned_by', 'assigned_sdk'];
+
 async function runPasses() {
+  await copyOwners();
   if (!team.startId) return 0;
   // First run (boot / team change): full sweep from team start; then only recent docs.
   const full = !bookmark;
@@ -345,13 +332,8 @@ async function tick() {
   timer = setTimeout(tick, TICK_MS * 2 ** Math.min(failures, 3));
 }
 
-/** Boot: index + start the always-on assigner. */
+/** Boot: start the always-on assigner (indexes: repos/mongo.js). */
 export async function startAssigner() {
-  try {
-    await col('metadata').createIndex({ assigned_to: 1 });
-  } catch (e) {
-    console.warn(`[split] index: ${e.message}`);
-  }
   if (!timer) timer = setTimeout(tick, 0);
 }
 export function stopAssigner() {
@@ -365,7 +347,6 @@ function reset() {
   pastCache = null;
   counts = new Map();
   bookmark = 0;
-  skipped.clear();
   clearAccessCache();
 }
 
@@ -396,11 +377,10 @@ async function totals(fresh = false) {
   return out;
 }
 async function countTotals(day) {
-  const rows = await col('metadata')
+  const rows = await col('session_results')
     .aggregate([
-      { $match: { assigned_to: { $exists: true }, ...(day ? { assigned_day: day } : {}) } },
-      { $group: { _id: KEY_EXPR, a: { $max: '$assigned_to' } } },
-      { $group: { _id: '$a', n: { $sum: 1 } } },
+      { $match: { ...OWNED, ...(day ? { assigned_day: day } : {}) } },
+      { $group: { _id: '$assigned_to', n: { $sum: 1 } } },
     ])
     .toArray();
   return new Map(rows.map((r) => [String(r._id), r.n]));
@@ -450,7 +430,7 @@ export async function overview() {
       lastError: status.lastError ? { at: iso(status.lastError.at), message: status.lastError.message } : null,
       members: status.members,
       waiting: status.waiting,
-      today: status.today.day === today ? { found: status.today.found, assigned: status.today.assigned, keptShared: status.today.keptShared } : { found: 0, assigned: 0, keptShared: 0 },
+      today: status.today.day === today ? { found: status.today.found, assigned: status.today.assigned } : { found: 0, assigned: 0 },
     },
   };
 }
@@ -468,6 +448,7 @@ async function addMembers(ids, by) {
 
 /** Set team = `ids`. Removing a member only when they hold no captures (move them first). */
 export async function setTeam(ids, by) {
+  await copyOwners();
   const wanted = [...new Set(ids.map(String))];
   const cur = (await loadTeam()).members.map((m) => m.id);
   const add = wanted.filter((id) => !cur.includes(id));
@@ -494,45 +475,25 @@ export async function setTeam(ids, by) {
  * Day of nobody's capture = newest capture time (same day the lists show). dry = preview only.
  */
 export async function divideDays({ fromDay, toDay, dry }, by) {
+  await copyOwners();
   const { members } = await loadTeam();
   const active = members.filter((m) => m.active).map((m) => m.id);
   if (!active.length) throw new HttpError(400, 'Add people to the team first');
   const { start } = istWindow(fromDay, fromDay);
   const { end } = istWindow(toDay, toDay);
-  const projection = { env_id: 1, request_id: 1, client: 1, started_at: 1, timestamp: 1, assigned_to: 1, assigned_day: 1, assigned_sdk: 1 };
+  const projection = { created_at: 1, assigned_to: 1, assigned_day: 1, assigned_sdk: 1 };
   const [inWindow, assigned] = await Promise.all([
-    col('metadata')
-      .find(
-        { env_id: { $type: 'string' }, $or: [{ timestamp: { $gte: start, $lte: end } }, { started_at: { $gte: start, $lte: end } }] },
-        { projection },
-      )
+    col('session_results')
+      .find({ ...ROWS_ONLY, created_at: { $gte: start, $lte: end }, assigned_to: null }, { projection })
       .toArray(),
-    col('metadata').find({ assigned_day: { $gte: fromDay, $lte: toDay }, assigned_to: { $exists: true } }, { projection }).toArray(),
+    col('session_results').find({ ...OWNED, assigned_day: { $gte: fromDay, $lte: toDay } }, { projection }).toArray(),
   ]);
-  // Units: key → { doc, t, owner, day, flag }
+  // Units: row id → { doc, t, owner, day, flag }
   const units = new Map();
-  for (const [k, d] of ownedUnits(assigned)) units.set(k, { doc: d, t: timeOf(d).getTime(), owner: String(d.assigned_to), day: d.assigned_day, flag: d.assigned_sdk });
-  const free = new Map();
-  const taken = new Set(inWindow.filter((d) => d.assigned_to != null).map(keyOf)); // has an owner (maybe under another day)
+  for (const d of assigned) units.set(String(d._id), { doc: d, t: timeOf(d).getTime(), owner: String(d.assigned_to), day: d.assigned_day, flag: d.assigned_sdk });
   for (const d of inWindow) {
-    const k = keyOf(d);
-    if (units.has(k) || taken.has(k)) continue;
-    const u = free.get(k) ?? { doc: d, t: 0, inserted: 0, owner: null };
-    u.t = Math.max(u.t, timeOf(d).getTime());
-    u.inserted = Math.max(u.inserted, d._id.getTimestamp().getTime());
-    free.set(k, u);
-  }
-  // Owner may sit on a doc outside the window (retake another day).
-  const keys = [...free.keys()];
-  for (let i = 0; i < keys.length; i += 1000) {
-    const more = await col('metadata')
-      .find({ ...byKeys(keys.slice(i, i + 1000)), assigned_to: { $exists: true } }, { projection: { _id: 0, env_id: 1, request_id: 1, client: 1 } })
-      .toArray();
-    for (const d of more) free.delete(keyOf(d));
-  }
-  for (const [k, u] of free) {
-    if (Date.now() - u.inserted < WAIT_MS) continue; // just arrived → the assigner handles it
-    units.set(k, { ...u, day: istDay(new Date(u.t)) });
+    if (Date.now() - d._id.getTimestamp().getTime() < WAIT_MS) continue; // just arrived → the assigner handles it
+    units.set(String(d._id), { doc: d, t: timeOf(d).getTime(), owner: null, day: istDay(timeOf(d)) });
   }
 
   const facts = await splitFacts([...units.keys()]);
@@ -563,14 +524,14 @@ export async function divideDays({ fromDay, toDay, dry }, by) {
     const to = target.get(key);
     if (!to && u.flag === u.sdk) continue;
     ops.push({
-      updateMany: {
+      updateOne: {
         // Owner changed meanwhile → left alone.
-        filter: { ...byKey(key, u.doc), assigned_to: u.owner ?? { $exists: false } },
+        filter: { _id: u.doc._id, assigned_to: u.owner },
         update: { $set: { assigned_sdk: u.sdk, ...(to ? { assigned_to: to, assigned_day: u.day, assigned_at: now, assigned_by: by.id } : {}) } },
       },
     });
   }
-  for (let i = 0; i < ops.length; i += 500) await col('metadata').bulkWrite(ops.slice(i, i + 500), { ordered: false });
+  for (let i = 0; i < ops.length; i += 500) await col('session_results').bulkWrite(ops.slice(i, i + 500), { ordered: false });
   await audit(by, 'split.divide', {
     days: { from: null, to: fromDay === toDay ? fromDay : `${fromDay} – ${toDay}` },
     captures: { from: null, to: changes.length },
@@ -582,16 +543,16 @@ export async function divideDays({ fromDay, toDay, dry }, by) {
 /** Move `from`'s captures (assigned days fromDay..toDay) to `to` (joins team if needed). */
 export async function move({ from, to, fromDay, toDay }, by) {
   if (from === to) throw new HttpError(400, 'Pick a different person');
+  await copyOwners();
   const { members } = await loadTeam();
   if (!members.some((m) => m.id === to)) await addMembers([to], by);
-  const filter = { assigned_to: from, assigned_day: { $gte: fromDay, $lte: toDay } };
-  const envs = [...new Set((await col('metadata').find(filter, { projection: { _id: 0, env_id: 1, request_id: 1, client: 1 } }).toArray()).map(keyOf))];
-  const res = await col('metadata').updateMany(filter, { $set: { assigned_to: to, assigned_at: new Date(), assigned_by: by.id } });
+  const filter = { ...ROWS_ONLY, assigned_to: from, assigned_day: { $gte: fromDay, $lte: toDay } };
+  const res = await col('session_results').updateMany(filter, { $set: { assigned_to: to, assigned_at: new Date(), assigned_by: by.id } });
   await audit(by, 'split.move', {
     owner: { from, to },
     days: { from: null, to: fromDay === toDay ? fromDay : `${fromDay} – ${toDay}` },
-    captures: { from: null, to: envs.length },
+    captures: { from: null, to: res.modifiedCount },
   });
   reset();
-  return { moved: envs.length, ...(await overview()) };
+  return { moved: res.modifiedCount, ...(await overview()) };
 }

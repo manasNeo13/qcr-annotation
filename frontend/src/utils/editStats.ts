@@ -2,7 +2,6 @@
  * Edit stats helpers. computeEditStats mirrors backend lib/editStats.js (mock mode only).
  * Changed = original OCR (history[0]) ≠ current, per field, after normalising.
  */
-import { LATENCY_KEYS } from '../types';
 import type {
   AnnotatorStats,
   DayStats,
@@ -214,23 +213,21 @@ export const toIST = (v: string | null | undefined): string => {
   return `${p.day} ${p.month} ${p.year}, ${p.hour}:${p.minute}:${p.second} ${String(p.dayPeriod).toUpperCase()}`;
 };
 
-const latencyHead = (k: (typeof LATENCY_KEYS)[number]) => (k === 'vlm' ? 'Model latency (ms)' : `Latency ${k} (ms)`);
-
-/** useEnvId (Reliance): first column = Env ID, the id its rows are counted by. */
+/** useEnvId (Reliance): first column = Env ID (its request ids are junk). */
 export const detailLines = (rows: StatsRow[], useEnvId = false): Cell[][] => [
   [
     useEnvId ? 'Env ID' : 'Request ID', 'Capture day', 'EAN',
     'Original batch', 'Final batch', 'Original MRP', 'Final MRP',
     'Original MFD', 'Final MFD', 'Original expiry', 'Final expiry',
     'Fields changed', 'Any change', 'Annotators', 'Last edited at',
-    'Started at (IST)', 'Finished at (IST)', ...LATENCY_KEYS.map(latencyHead),
+    'Captured at (IST)',
   ],
   ...rows.map((r) => [
-    useEnvId ? r.id : r.requestId ?? '', r.captureDay, r.ean,
+    (useEnvId ? r.envId : r.requestId) ?? '', r.captureDay, r.ean,
     r.original.batchNumber, r.final.batchNumber, r.original.mrp, r.final.mrp,
     r.original.mfgDate, r.final.mfgDate, r.original.expiryDate, r.final.expiryDate,
     r.changed.map((k) => FIELD_LABELS[k]).join(' | '), r.changed.length ? 'Yes' : 'No',
     r.editors.join(' | '), r.lastEditedAt ?? '',
-    toIST(r.startedAt), toIST(r.finishedAt), ...LATENCY_KEYS.map((k) => r.latencyMs?.[k] ?? ''),
+    toIST(r.startedAt),
   ]),
 ];

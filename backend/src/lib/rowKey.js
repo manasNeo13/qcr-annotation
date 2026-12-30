@@ -1,51 +1,31 @@
 /**
- * What is one row (list, stats, accuracy, split team, live)?
- *   Reliance      → one row per env_id. Retakes share the env_id → latest scan (started_at) is shown.
- *                   Its request ids are not usable as a key: one id can sit on thousands of captures.
- *   Other clients → one row per request_id (retake first, then latest started_at).
- *   No request_id → env_id (old captures).
- * The rule exists three times (JS, aggregation, find filter): keep them the same.
+ * What is one row (list, stats, accuracy, split team, live)? Everything comes from session_results (2026-12-30).
+ *   Row = one session_results doc that is NOT a retake (is_recapture ≠ true). Row id = its _id, day = its created_at.
+ *         → dashboard total of a day = countDocuments({ created_at: <that IST day>, is_recapture: { $ne: true } }).
+ *   Retake (is_recapture true) = never a row. It belongs to the closest earlier row with the same env_id + client;
+ *         that row shows the values of its latest retake ("Recaptured").
+ *         No earlier row → shown nowhere.
+ * env_id is NOT unique per row: the same id can come back on another item.
+ * The retake rule exists twice: ownRetake (mongo.js, aggregation) and baseOf (here, JS). Keep them the same.
  */
+import { ObjectId } from 'mongodb';
 
-/** metadata.client / session_results.client_name of Reliance (also "reliance-…"). */
-const RELIANCE = /^\s*reliance/i;
-export const isReliance = (client) => RELIANCE.test(String(client ?? ''));
+/** session_results filter: rows only, no retakes. */
+export const ROWS_ONLY = { is_recapture: { $ne: true } };
+export const isRetake = (d) => d.is_recapture === true;
 
-const blank = (v) => v == null || v === '';
+/** Row ids (text from the browser) → ObjectIds; anything else (old links) dropped. */
+export const toIds = (keys) => keys.filter((k) => /^[0-9a-f]{24}$/i.test(String(k))).map((k) => new ObjectId(String(k)));
 
-/** Row key of a metadata / session_results doc. Needs env_id, request_id and client / client_name loaded. */
-export const rowKeyOf = (d) => (isReliance(d.client ?? d.client_name) || blank(d.request_id) ? (d.env_id ?? null) : String(d.request_id));
+const ms = (d) => (d.created_at instanceof Date ? d.created_at.getTime() : NaN);
 
-/** Same tests inside an aggregation on metadata. */
-export const IS_RELIANCE = {
-  $regexMatch: { input: { $convert: { input: '$client', to: 'string', onError: '', onNull: '' } }, regex: '^\\s*reliance', options: 'i' },
-};
-export const ROW_KEY = {
-  $cond: [{ $or: [IS_RELIANCE, { $in: [{ $ifNull: ['$request_id', ''] }, ['']] }] }, '$env_id', { $toString: '$request_id' }],
-};
-/** First sort field of "which scan is shown": retake flag, except Reliance (time only). */
-export const TAKE_RANK = { $cond: [{ $and: [{ $not: [IS_RELIANCE] }, { $ifNull: ['$is_recapture', false] }] }, 1, 0] };
-
-/** Same order in JS: is scan a shown instead of scan b? */
-export function betterTake(a, b) {
-  const rank = (d) => (!isReliance(d.client) && d.is_recapture ? 1 : 0);
-  const time = (d) => new Date(d.started_at).getTime() || 0;
-  return rank(a) !== rank(b) ? rank(a) > rank(b) : time(a) > time(b);
+/** The row a retake belongs to: closest earlier row of the same env_id + client. rows = row docs of that env_id. */
+export function baseOf(retake, rows) {
+  let best = null;
+  for (const r of rows) {
+    if (isRetake(r) || r.env_id !== retake.env_id || (r.client_name ?? null) !== (retake.client_name ?? null)) continue;
+    if (!(ms(r) <= ms(retake))) continue;
+    if (!best || ms(r) > ms(best) || (ms(r) === ms(best) && String(r._id) > String(best._id))) best = r;
+  }
+  return best;
 }
-
-/** metadata docs of these row keys. */
-export const docsOfKeys = (keys) => ({
-  $or: [
-    { env_id: { $in: keys }, client: RELIANCE },
-    { request_id: { $in: keys }, client: { $not: RELIANCE } },
-    { env_id: { $in: keys }, request_id: { $in: [null, ''] } },
-  ],
-});
-/** metadata docs of one row; d = any doc of it (keeps the request id's stored type). */
-export const docsOfKey = (key, d) => {
-  if (isReliance(d?.client ?? d?.client_name)) return { env_id: key, client: RELIANCE };
-  if (!blank(d?.request_id)) return { request_id: d.request_id, client: { $not: RELIANCE } };
-  return { env_id: key, request_id: { $in: [null, ''] } };
-};
-/** Filter part: Reliance docs only. */
-export const RELIANCE_DOCS = { client: RELIANCE };

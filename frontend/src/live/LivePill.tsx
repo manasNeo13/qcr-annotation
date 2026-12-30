@@ -59,7 +59,7 @@ const ADDED_MS = 3_000;
 export default function LivePill({ view, onRefresh }: { view: LiveView; onRefresh: (events: LiveEvent[]) => void }) {
   const { status, pending, dismiss } = useLive();
   const mine = pending.filter((e) => matchesView(e, view));
-  const mineKey = mine.map((e) => e.env).join('|');
+  const mineKey = mine.map((e) => e.key ?? e.env).join('|');
 
   const [added, setAdded] = useState(0);
   const refreshRef = useRef(onRefresh);
@@ -68,7 +68,7 @@ export default function LivePill({ view, onRefresh }: { view: LiveView; onRefres
   useEffect(() => {
     if (!mine.length) return;
     refreshRef.current(mine);
-    dismiss(mine.map((e) => e.env));
+    dismiss(mine.map((e) => e.key ?? e.env));
     setAdded((n) => n + mine.length);
     clearTimeout(addedTimer.current);
     addedTimer.current = setTimeout(() => setAdded(0), ADDED_MS);

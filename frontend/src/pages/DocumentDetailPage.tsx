@@ -941,12 +941,12 @@ function DocumentDetail({ id }: { id: string }) {
               </Box>
               <Typography sx={{ fontSize: 13, color: colors.muted, mt: 0.25 }}>
                 Captured {formatDateTime(doc.createdAt)}
-                {/* Row id = request id; Reliance + old captures: env id. */}
-                {doc.envId && (
+                {/* Reliance sends no usable request id → Env ID. */}
+                {(doc.requestId ?? doc.envId) && (
                   <>
-                    {doc.envId === doc.id ? ' · Env ID ' : ' · Request ID '}
+                    {doc.requestId ? ' · Request ID ' : ' · Env ID '}
                     <Box component="span" sx={{ fontFamily: 'ui-monospace, monospace', color: colors.textDark, userSelect: 'all' }}>
-                      {doc.id}
+                      {doc.requestId ?? doc.envId}
                     </Box>
                   </>
                 )}

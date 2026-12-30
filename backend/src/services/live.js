@@ -1,12 +1,11 @@
 /**
  * Live captures: one shared poller per backend process; browsers ask /api/live/events every 30s.
  *
- *   DB  ──(every 30s, metadata by _id)──▶ poller ──▶ buffer (15 min) ──▶ /api/live/events?since=
+ *   DB  ──(every 30s, session_results by _id)──▶ poller ──▶ buffer (15 min) ──▶ /api/live/events?since=
  *
  * - Polls only while someone is watching (a browser asked in the last ~40s).
  * - Browser away longer than the buffer / poller restarted since → `stale: true` → browser reloads lists.
  * - Re-reads the last 2 min each tick (inserts can land slightly out of _id order) + `seen` set → no dupes.
- * - Docs without image / environment yet are re-checked for up to 10 min, then dropped.
  * - DB errors → back off (30s, 60s, 2 min, max 4 min). Never crashes the API.
  * - Events are filtered per user by store scope (repo.live.visibleTo).
  * - Edits (any app) on captures from the last 24h: value fingerprints compared tick to tick → "updated" { envs }.
@@ -21,15 +20,14 @@ const split = env.DATA_SOURCE === 'mongo' ? await import('../repos/split.js') : 
 
 export const POLL_MS = 30_000;
 const OVERLAP_MS = 120_000;
-const WAIT_MAX_MS = 10 * 60_000;
+const SEEN_MS = OVERLAP_MS + 10 * 60_000;
 const BUFFER_MS = 15 * 60_000;
 const ACTIVE_MS = 2 * POLL_MS + 10_000;
 const MAX_BACKOFF = 8;
 const EDIT_WINDOW_MS = 24 * 3600_000;
 const EDIT_LIMIT = 5000; // newest docs fingerprinted per tick
 
-const seen = new Map(); // metadata _id → first seen (ms)
-const waiting = new Map(); // metadata _id → first seen (ms); no image / env yet
+const seen = new Map(); // session_results _id → first seen (ms)
 /** Announced events: { id, env, ts, ean, batch, stores, at } (at = server ms when announced). */
 let buffer = [];
 const listeners = new Set();
@@ -40,7 +38,7 @@ let bookmark = 0; // newest insert time seen (ms)
 let failures = 0;
 let lastPoll = 0;
 let runStart = 0; // server ms the current poller run started (events before it unknown)
-let prints = null; // metadata _id → { env, hash } at last tick
+let prints = null; // session_results _id → { env, hash } at last tick
 /** Edited captures: { env, key, stores, at }. */
 let updBuffer = [];
 
@@ -65,8 +63,7 @@ function ensureRunning() {
 async function collect() {
   const now = Date.now();
   const recent = await repo.live.since(Math.min(bookmark, now) - OVERLAP_MS);
-  for (const [id, at] of seen) if (now - at > OVERLAP_MS + WAIT_MAX_MS) seen.delete(id);
-  for (const [id, at] of waiting) if (now - at > WAIT_MAX_MS) waiting.delete(id);
+  for (const [id, at] of seen) if (now - at > SEEN_MS) seen.delete(id);
 
   const fresh = recent.filter((d) => !seen.has(d.id));
   for (const d of recent) bookmark = Math.max(bookmark, parseInt(d.id.slice(0, 8), 16) * 1000);
@@ -77,23 +74,8 @@ async function collect() {
     return [];
   }
 
-  const retry = await repo.live.byIds([...waiting.keys()].filter((id) => !fresh.some((d) => d.id === id)));
-  const candidates = [...fresh, ...retry];
-  const withImage = candidates.filter((d) => d.hasImage && d.env);
-  const stores = await repo.live.storesOf([...new Set(withImage.map((d) => d.env))]);
-
-  const ready = [];
-  for (const d of candidates) {
-    if (!seen.has(d.id)) seen.set(d.id, now);
-    const keys = stores.get(d.env);
-    if (d.hasImage && d.env && (keys || repo.name === 'memory')) {
-      waiting.delete(d.id);
-      ready.push({ ...d, stores: keys ?? [], at: now });
-    } else if (!waiting.has(d.id)) {
-      waiting.set(d.id, now);
-    }
-  }
-  return ready;
+  for (const d of fresh) seen.set(d.id, now);
+  return fresh.map((d) => ({ ...d, stores: [d.client], at: now }));
 }
 
 /** Split team: captures handed to a member since the last tick (after the SDK-edit wait, or swapped). */
@@ -101,10 +83,10 @@ async function collectAssigned() {
   const now = Date.now();
   const list = (await repo.live.assignedSince(now - 2 * OVERLAP_MS - POLL_MS)).filter((e) => !seen.has(`${e.id}>${e.to}`));
   for (const e of list) seen.set(`${e.id}>${e.to}`, now);
-  return list.map((e) => ({ ...e, stores: [], at: now }));
+  return list.map((e) => ({ ...e, stores: [e.client], at: now }));
 }
 
-/** Compare fingerprints with last tick → edited captures [{ env, key }]. */
+/** Compare fingerprints with last tick → edited captures [{ env, key, stores }]. */
 async function detectEdits() {
   const since = Date.now() - EDIT_WINDOW_MS;
   const list = await repo.live.prints(since, EDIT_LIMIT);
@@ -112,12 +94,12 @@ async function detectEdits() {
   const prev = prints;
   prints = next;
   if (!prev) return [];
-  const edited = new Map(); // env → row key
+  const edited = new Map(); // row key → capture
   for (const [id, p] of next) {
     const old = prev.get(id);
-    if (old && old.hash !== p.hash && p.env) edited.set(p.env, p.key ?? p.env);
+    if (old && old.hash !== p.hash) edited.set(p.key, { env: p.env, key: p.key, stores: [p.client] });
   }
-  return [...edited].map(([env, key]) => ({ env, key }));
+  return [...edited.values()];
 }
 
 async function tick() {
@@ -133,8 +115,7 @@ async function tick() {
     failures = 0;
     if (edited.length) {
       const now = Date.now();
-      const stores = await repo.live.storesOf(edited.map((e) => e.env));
-      const ups = edited.filter((e) => stores.has(e.env)).map((e) => ({ ...e, stores: stores.get(e.env), at: now }));
+      const ups = edited.map((e) => ({ ...e, at: now }));
       updBuffer = [...updBuffer.filter((u) => now - u.at < BUFFER_MS), ...ups];
       for (const fn of listeners) fn([]); // status/order may change → drop cached id lists
     }

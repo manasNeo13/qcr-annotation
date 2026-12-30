@@ -40,11 +40,12 @@ export interface InvalidInfo {
 }
 
 export interface DocumentItem {
-  /** Row id: request_id for new scans, env_id for Reliance and old captures. */
+  /** Row id: session_results _id of the scan (retakes show on their first scan's row). */
   id: string;
-  /** Capture id (env_id) of the shown scan. */
-  envId?: string;
-  /** Shown scan is a retake of this request. */
+  /** Env ID of the capture. Can repeat on another capture. */
+  envId?: string | null;
+  requestId?: string | null;
+  /** Values shown come from a retake. */
   recaptured?: boolean;
   productName: string;
   fileName: string;
@@ -265,16 +266,11 @@ export interface StatsRow {
   editors: string[];
   saves: number;
   lastEditedAt: string | null;
-  /** New scans only (latest recapture); old captures → null/missing. */
   requestId?: string | null;
+  envId?: string | null;
   assignedTo?: string | null;
   startedAt?: string | null;
-  finishedAt?: string | null;
-  latencyMs?: Partial<Record<LatencyKey, number>> | null;
 }
-
-export const LATENCY_KEYS = ['gate', 'patch', 'reader', 'vlm', 'total'] as const;
-export type LatencyKey = (typeof LATENCY_KEYS)[number];
 
 export type EditSource = 'dashboard' | 'sdk';
 
@@ -411,7 +407,7 @@ export interface SplitAssigner {
   /** New captures waiting ~2 min for a possible SDK edit before they get a person. */
   waiting: number;
   /** Today on this copy: new captures found, shared out, kept shared (began before the team). */
-  today: { found: number; assigned: number; keptShared: number };
+  today: { found: number; assigned: number };
 }
 export interface SplitKinds {
   sdk: number;

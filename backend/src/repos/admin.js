@@ -135,17 +135,14 @@ export async function storeOptions() {
 }
 
 // ── Clients (for user assignment) ────────────────────────────────────────
-/** Client names from captures (environment.client_name + new scans' metadata.client), as stored. Cached 5 min. */
+/** Client names from captures (session_results.client_name), as stored. Cached 5 min. */
 let clientsCache = null;
 export async function clientOptions() {
   if (clientsCache && Date.now() - clientsCache.at < 5 * 60_000) return clientsCache.list;
-  const [env, scans] = await Promise.all([
-    col('environment').distinct('client_name'),
-    col('metadata').distinct('client', { started_at: { $exists: true } }),
-  ]);
-  // Same client in both (any case) → one entry, environment spelling first.
+  const names = await col('session_results').distinct('client_name');
+  // Same client in different cases → one entry.
   const byKey = new Map();
-  for (const c of [...env, ...scans]) {
+  for (const c of names) {
     if (typeof c !== 'string' || !c.trim()) continue;
     const k = c.trim().toLowerCase();
     if (!byKey.has(k)) byKey.set(k, c.trim());

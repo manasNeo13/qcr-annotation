@@ -20,7 +20,7 @@ const router = Router();
 router.use(requireAuth);
 const canView = requirePerm(...VIEW_PERMISSIONS);
 
-/** Repo DTO → API DocumentItem (frontend/src/types). id = env_id in mongo mode. */
+/** Repo DTO → API DocumentItem (frontend/src/types). id = session_results _id in mongo mode. */
 const present = ({ imageRef, images, streamRef: _stream, ...d }) => ({
   ...d,
   imageUrl: signBlobUrl(imageRef),
